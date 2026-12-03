@@ -35,62 +35,7 @@ export const NFL_TEAMS = {
 };
 
 // Broadcast network info with logos
-export const BROADCAST_NETWORKS = {
-  'ESPN': {
-    logo: 'https://a.espncdn.com/favicon.ico',
-    color: 'text-red-400'
-  },
-  'ESPN+': {
-    logo: 'https://a.espncdn.com/favicon.ico',
-    color: 'text-red-400'
-  },
-  'ABC': {
-    logo: 'https://upload.wikimedia.org/wikipedia/commons/thumb/2/2f/ABC-2021-LOGO.svg/120px-ABC-2021-LOGO.svg.png',
-    color: 'text-yellow-400'
-  },
-  'CBS': {
-    logo: 'https://upload.wikimedia.org/wikipedia/commons/thumb/4/4e/CBS_logo.svg/100px-CBS_logo.svg.png',
-    color: 'text-blue-400',
-    invert: true
-  },
-  'FOX': {
-    logo: 'https://upload.wikimedia.org/wikipedia/commons/thumb/c/c0/Fox_Broadcasting_Company_logo_%282019%29.svg/100px-Fox_Broadcasting_Company_logo_%282019%29.svg.png',
-    color: 'text-blue-300',
-    invert: true
-  },
-  'NBC': {
-    logo: 'https://upload.wikimedia.org/wikipedia/commons/thumb/3/3f/NBC_logo.svg/100px-NBC_logo.svg.png',
-    color: 'text-purple-400'
-  },
-  'PEACOCK': {
-    logo: 'https://upload.wikimedia.org/wikipedia/commons/thumb/3/3f/NBC_logo.svg/100px-NBC_logo.svg.png',
-    color: 'text-purple-400'
-  },
-  'NFL NETWORK': {
-    logo: 'https://static.www.nfl.com/league/apps/clubs/icons/NFL_favicon.ico',
-    color: 'text-blue-400'
-  },
-  'NFLN': {
-    logo: 'https://static.www.nfl.com/league/apps/clubs/icons/NFL_favicon.ico',
-    color: 'text-blue-400'
-  },
-  'AMAZON': {
-    logo: 'https://images-na.ssl-images-amazon.com/images/G/01/primevideo/seo/primevideo-seo-logo.png',
-    color: 'text-cyan-400'
-  },
-  'PRIME': {
-    logo: 'https://images-na.ssl-images-amazon.com/images/G/01/primevideo/seo/primevideo-seo-logo.png',
-    color: 'text-cyan-400'
-  },
-  'PRIME VIDEO': {
-    logo: 'https://images-na.ssl-images-amazon.com/images/G/01/primevideo/seo/primevideo-seo-logo.png',
-    color: 'text-cyan-400'
-  },
-  'NETFLIX': {
-    logo: 'https://assets.nflxext.com/us/ffe/siteui/common/icons/nficon2016.ico',
-    color: 'text-red-500'
-  }
-};
+export { BROADCAST_NETWORKS } from '../broadcasts';
 
 // Playoff round names (keyed by ESPN playoff round number)
 export const PLAYOFF_ROUNDS = {

@@ -1,16 +1,18 @@
+import TodaySchedule from './TodaySchedule';
+import { getLocalDateStr } from '../utils/schedule-date';
 import useDailySchedule from '../hooks/useDailySchedule';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Calendar, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Trophy, TrendingUp, Users, Target, AlertTriangle, ArrowRight } from 'lucide-react';
 import { nflAPI, scheduleAPI, bracketAPI } from '../api';
-import { getSportModule } from '../sports';
+import BroadcastLogo from '../components/BroadcastLogo';
 import { useAuth } from '../context/AuthContext';
 import Loading from '../components/Loading';
 import BrandLogo from '../components/BrandLogo';
 import TeamInfoDialog from '../components/TeamInfoDialog';
 import StatRankingDialog from '../components/StatRankingDialog';
 import BoxScore from '../components/BoxScore';
-import { PLAYOFF_ROUNDS, BROADCAST_NETWORKS } from '../sports/nfl/constants';
+import { PLAYOFF_ROUNDS } from '../sports/nfl/constants';
 import { useThemedLogo, useThemedColor } from '../utils/logo';
 import { useTheme } from '../context/ThemeContext';
 import useLiveScores from '../hooks/useLiveScores';
@@ -20,14 +22,6 @@ import Gamecast from '../components/Gamecast';
 import ShotChart from '../components/ShotChart';
 import { trackSportTabClick, trackGamecastOpen, trackGamecastClose, trackEvent } from '../utils/analytics';
 import { trackingAPI } from '../api';
-
-/** Get today's date as YYYY-MM-DD in local timezone (not UTC) */
-function getLocalDateStr(d = new Date()) {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
 
 const SPORT_TABS = [
   { id: 'nfl', name: 'NFL', implemented: true, scheduleType: 'weekly' },
@@ -149,20 +143,95 @@ const StandingBadge = ({ label, rank }) => {
   return <span className="font-medium text-fg/45">{label} #{rank}</span>;
 };
 
+// DatePicker component for daily sports
+function DatePicker({ date, onChange }) {
+  const dateObj = new Date(date + 'T12:00:00'); // noon to avoid timezone issues
+  const formatted = dateObj.toLocaleDateString('en-US', {
+    weekday: 'long', month: 'long', day: 'numeric', year: 'numeric'
+  });
+
+  const changeDate = (delta) => {
+    const d = new Date(date + 'T12:00:00');
+    d.setDate(d.getDate() + delta);
+    onChange(getLocalDateStr(d));
+  };
+
+  const isToday = date === getLocalDateStr();
+
+  return (
+    <div className="flex items-center gap-2 mb-4 sm:mb-6">
+      <button aria-label="Previous day" onClick={() => changeDate(-1)} className="p-2 bg-fg/5 hover:bg-fg/10 rounded-lg transition-colors flex-shrink-0">
+        <ChevronLeft className="w-5 h-5 text-fg" />
+      </button>
+      <label className="relative flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-center focus-within:ring-2 focus-within:ring-fg/50">
+        <span className="text-fg font-medium text-sm sm:text-base">{formatted}</span>
+        <Calendar className="h-4 w-4 shrink-0 text-fg/60" />
+        <input type="date" value={date} aria-label="Choose schedule date"
+          onClick={event => event.currentTarget.showPicker?.()}
+          onChange={event => { if (event.target.value) onChange(event.target.value); }}
+          className="absolute inset-0 h-full w-full cursor-pointer opacity-0" />
+      </label>
+      <button aria-label="Next day" onClick={() => changeDate(1)} className="p-2 bg-fg/5 hover:bg-fg/10 rounded-lg transition-colors flex-shrink-0">
+        <ChevronRight className="w-5 h-5 text-fg" />
+      </button>
+      {!isToday && (
+        <button
+          onClick={() => onChange(getLocalDateStr())}
+          className="px-3 py-2 bg-fg/10 hover:bg-fg/15 rounded-lg transition-colors text-fg text-sm font-medium flex-shrink-0"
+        >
+          Today
+        </button>
+      )}
+    </div>
+  );
+}
+
 export default function Schedule() {
   const { user } = useAuth();
+  const [params] = useSearchParams();
+  const sport = SPORT_TABS.find(tab => tab.id === params.get('sport'));
+  const active = sport?.id || 'today';
+
+  return (
+    <div className="max-w-3xl mx-auto px-3 sm:px-4 pt-0 sm:pt-8 pb-6">
+      <nav aria-label="Schedule views" className="grid grid-cols-6 mb-5 rounded-xl bg-fg/5 p-1">
+        {[{ id: 'today', name: 'Today' }, ...SPORT_TABS].map(tab => (
+          <Link key={tab.id} to={tab.id === 'today' ? '/schedule' : '/schedule?sport=' + tab.id}
+            aria-current={active === tab.id ? 'page' : undefined}
+            onClick={() => {
+              trackSportTabClick(tab.id);
+              trackingAPI.event('sport_tab_switch', { sportId: tab.id });
+            }}
+            className={`rounded-lg py-2.5 text-center text-xs sm:text-sm font-semibold transition-colors ${active === tab.id
+              ? 'bg-elevated text-fg shadow-sm ring-1 ring-fg/10' : 'text-fg/60 hover:text-fg hover:bg-fg/5'}`}>
+            {tab.name}
+          </Link>
+        ))}
+      </nav>
+      {sport ? <SportSchedule key={sport.id} selectedSport={sport.id} /> : <TodaySchedule />}
+      {!user && (
+        <Link to="/login" className="glass-card mt-6 flex items-center gap-3 rounded-xl p-3 sm:p-4 group">
+          <BrandLogo size="md" />
+          <span className="flex-1">
+            <span className="block font-semibold text-fg">Join a Survivor Pool</span>
+            <span className="text-sm text-fg/60">Sign in to create or join a league and start making picks</span>
+          </span>
+          <ArrowRight className="h-5 w-5 text-fg/50 group-hover:text-fg" />
+        </Link>
+      )}
+    </div>
+  );
+}
+
+function SportSchedule({ selectedSport }) {
   const { isDark } = useTheme();
   const tl = useThemedLogo();
   const tc = useThemedColor();
   const [searchParams, setSearchParams] = useSearchParams();
   const initialUrlParams = useRef({
-    sport: searchParams.get('sport'),
+    game: searchParams.get('game'),
     week: searchParams.get('week'),
     date: searchParams.get('date'),
-  });
-  const [selectedSport, setSelectedSport] = useState(() => {
-    const urlSport = initialUrlParams.current.sport;
-    return (urlSport && SPORT_TABS.some(s => s.id === urlSport)) ? urlSport : 'nfl';
   });
   const [season, setSeason] = useState(null);
   const [currentWeek, setCurrentWeek] = useState(1);
@@ -198,7 +267,6 @@ export default function Schedule() {
   const [reloadWeek, setReloadWeek] = useState(0);
   const [leagueRanksByStat, setLeagueRanksByStat] = useState({});
   const [leagueRanksLoaded, setLeagueRanksLoaded] = useState(false);
-  const [sportStatuses, setSportStatuses] = useState({});
   const [dailySportSeasons, setDailySportSeasons] = useState({});
   const [showDailySeasonDropdown, setShowDailySeasonDropdown] = useState(false);
 
@@ -754,8 +822,11 @@ export default function Schedule() {
     } else {
       params.set('date', selectedDate);
     }
-    setSearchParams(params, { replace: true });
-  }, [selectedSport, selectedWeek, selectedDate, season, setSearchParams]);
+    const link = initialUrlParams.current;
+    if ((link.date && link.date !== selectedDate) || (season && link.week && Number(link.week) !== selectedWeek)) link.game = null;
+    if (link.game) params.set('game', link.game);
+    if (params.toString() !== searchParams.toString()) setSearchParams(params, { replace: true });
+  }, [selectedSport, selectedWeek, selectedDate, season, expandedGame, searchParams, setSearchParams]);
 
   const getTeamStandingBadges = (team) => {
     if (!team) return [];
@@ -782,44 +853,6 @@ export default function Schedule() {
     }
 
     return badges;
-  };
-
-  // DatePicker component for daily sports
-  const DatePicker = ({ date, onChange }) => {
-    const dateObj = new Date(date + 'T12:00:00'); // noon to avoid timezone issues
-    const formatted = dateObj.toLocaleDateString('en-US', {
-      weekday: 'long', month: 'long', day: 'numeric', year: 'numeric'
-    });
-
-    const changeDate = (delta) => {
-      const d = new Date(date + 'T12:00:00');
-      d.setDate(d.getDate() + delta);
-      onChange(getLocalDateStr(d));
-    };
-
-    const isToday = date === getLocalDateStr();
-
-    return (
-      <div className="flex items-center gap-2 mb-4 sm:mb-6">
-        <button onClick={() => changeDate(-1)} className="p-2 bg-fg/5 hover:bg-fg/10 rounded-lg transition-colors flex-shrink-0">
-          <ChevronLeft className="w-5 h-5 text-fg" />
-        </button>
-        <div className="flex-1 text-center">
-          <span className="text-fg font-medium text-sm sm:text-base">{formatted}</span>
-        </div>
-        <button onClick={() => changeDate(1)} className="p-2 bg-fg/5 hover:bg-fg/10 rounded-lg transition-colors flex-shrink-0">
-          <ChevronRight className="w-5 h-5 text-fg" />
-        </button>
-        {!isToday && (
-          <button
-            onClick={() => onChange(getLocalDateStr())}
-            className="px-3 py-2 bg-fg/10 hover:bg-fg/15 rounded-lg transition-colors text-fg text-sm font-medium flex-shrink-0"
-          >
-            Today
-          </button>
-        )}
-      </div>
-    );
   };
 
   // Generate season options (current year back to 2020)
@@ -854,6 +887,9 @@ export default function Schedule() {
   const [selectedDailyYears, setSelectedDailyYears] = useState({});
   const shownDailyYear = selectedDailyYears[selectedSport] || dailySportSeasons[selectedSport]?.season;
 
+  const currentOffseason = selectedDate === getLocalDateStr() && dailySportSeasons[selectedSport]?.isOffseason;
+  const nextGameDate = dailySportSeasons[selectedSport]?.nextGameDate;
+
   const handleDailySeasonChange = (newSeasonYear) => {
     const originalSeasonYear = dailySportSeasons[selectedSport]?.season;
     setSelectedDailyYears(prev => ({ ...prev, [selectedSport]: newSeasonYear }));
@@ -877,55 +913,11 @@ export default function Schedule() {
       setSelectedDate(date => date === previousDay ? today : date);
       lastToday.current = today;
       try {
-        // Fetch NFL season + all sport statuses in parallel
-        const [nflResult, ...dailyResults] = await Promise.allSettled([
-          nflAPI.getSeason(),
-          scheduleAPI.getSeason('nba'),
-          scheduleAPI.getSeason('mlb'),
-          scheduleAPI.getSeason('nhl'),
-          scheduleAPI.getSeason('ncaab'),
-        ]);
-
+        const result = selectedSport === 'nfl' ? await nflAPI.getSeason() : await scheduleAPI.getSeason(selectedSport);
         if (cancelled) return;
-
-        // Compute sport season statuses for tab indicators
-        const statuses = {};
-        const dailySports = ['nba', 'mlb', 'nhl', 'ncaab'];
-
-        if (nflResult.status === 'fulfilled') {
-          const nfl = nflResult.value;
-          if (nfl.displayName === 'Offseason' || nfl.isSeasonOver) {
-            // off-season — no indicator
-          } else if (nfl.seasonType === 1) {
-            statuses.nfl = 'preseason';
-          } else {
-            statuses.nfl = 'active';
-          }
-        }
-        const seasonData = {};
-        dailySports.forEach((sport, i) => {
-          if (dailyResults[i].status === 'fulfilled') {
-            const result = dailyResults[i].value;
-            const st = result.seasonType;
-            if (st === 2 || st === 3) statuses[sport] = 'active';
-            else if (st === 1) statuses[sport] = 'preseason';
-            seasonData[sport] = { season: result.season, seasonType: st };
-          }
-        });
-        setSportStatuses(statuses);
-        setDailySportSeasons(seasonData);
-
-        // Auto-select first in-season sport if no URL param was provided
-        if (!lastCalendar.current && !initialUrlParams.current.sport) {
-          const firstActive = SPORT_TABS.find(s => statuses[s.id] === 'active');
-          if (firstActive && firstActive.id !== selectedSport) {
-            setSelectedSport(firstActive.id);
-          }
-        }
-
-        // Process NFL season data
-        const result = nflResult.status === 'fulfilled' ? nflResult.value : null;
-        if (result?.season) {
+        if (selectedSport !== 'nfl') {
+          setDailySportSeasons({ [selectedSport]: result });
+        } else if (result?.season) {
           const year = result.season;
           const week = result.week;
           const seasonType = result.seasonType || 2;
@@ -963,7 +955,7 @@ export default function Schedule() {
       document.removeEventListener('visibilitychange', loadInitial);
       cancelled = true;
     };
-  }, [reloadSeason]);
+  }, [reloadSeason, selectedSport]);
 
   useEffect(() => {
     if (!initialLoadDone || selectedSport !== 'nfl' || !season) return;
@@ -1069,23 +1061,6 @@ export default function Schedule() {
     };
   }, [selectedSport, needsRankings]);
 
-  // Handle sport tab change
-  const handleSportChange = (sportId) => {
-    trackSportTabClick(sportId);
-    trackingAPI.event('sport_tab_switch', { sportId });
-    setSelectedSport(sportId);
-    setExpandedGame(null);
-    setGameDetails({});
-    setGameInjuries({});
-    setShowDailySeasonDropdown(false);
-    // Reset date to today for daily sports
-    const sportTab = SPORT_TABS.find(s => s.id === sportId);
-    if (sportTab?.scheduleType === 'daily') {
-      setSelectedDailyYears(prev => ({ ...prev, [sportId]: null }));
-      setSelectedDate(getLocalDateStr());
-    }
-  };
-
   const handleSeasonChange = (newSeason) => {
     setSeason(newSeason);
     setShowSeasonDropdown(false);
@@ -1095,6 +1070,7 @@ export default function Schedule() {
   };
 
   const toggleGameExpand = async (gameId, game = null) => {
+    if (String(gameId) !== initialUrlParams.current.game || expandedGame === gameId) initialUrlParams.current.game = null;
     if (expandedGame === gameId) {
       const duration = expandedAtRef.current ? Math.round((Date.now() - expandedAtRef.current) / 1000) : 0;
       trackGamecastClose(gameId, selectedSport, duration);
@@ -1150,6 +1126,23 @@ export default function Schedule() {
       }
     }
   };
+
+  // Follow links from Today through the same expansion path as a game-card click.
+  const followedGame = useRef(false);
+  useEffect(() => {
+    const target = initialUrlParams.current.game;
+    if (!target || followedGame.current) return;
+    const games = selectedSport === 'nfl'
+      ? (selectedSeasonType === 3 ? Object.values(playoffSchedule).flat() : schedule)
+      : liveGames;
+    const game = games.find(item => String(item.id) === target);
+    const card = document.getElementById('matchup-' + target);
+    if (!game || !card) return;
+    followedGame.current = true;
+    toggleGameExpand(game.id, game);
+    card.focus({ preventScroll: true });
+    card.scrollIntoView({ block: 'start' });
+  });
 
   const formatDay = (dateString) => {
     const date = new Date(dateString);
@@ -1229,48 +1222,6 @@ export default function Schedule() {
         })}
       </span>
     );
-  };
-
-  // Helper to get broadcast network logo
-  const getBroadcastInfo = (broadcast) => {
-    if (!broadcast) return null;
-
-    const broadcastUpper = broadcast.toUpperCase();
-
-    // Get sport-specific broadcast networks
-    const sportModule = getSportModule(selectedSport);
-    const sportNetworks = sportModule?.broadcastNetworks || {};
-    const allNetworks = { ...BROADCAST_NETWORKS, ...sportNetworks };
-
-    for (const [key, value] of Object.entries(allNetworks)) {
-      if (broadcastUpper.includes(key.toUpperCase())) {
-        return { name: broadcast, ...value };
-      }
-    }
-
-    return { name: broadcast, logo: null, color: 'text-fg/40' };
-  };
-
-  // Render broadcast with logo (text only as fallback)
-  const BroadcastIcon = ({ broadcast }) => {
-    const [imgError, setImgError] = useState(false);
-    const info = getBroadcastInfo(broadcast);
-    if (!info) return null;
-    
-    if (info.logo && !imgError) {
-      return (
-        <img 
-          src={info.logo} 
-          alt={info.name}
-          title={info.name}
-          className={`w-5 h-5 object-contain ${info.invert ? 'invert' : ''}`}
-          onError={() => setImgError(true)}
-        />
-      );
-    }
-    
-    // Fallback to text only — keep small, allow wrapping for long names
-    return <span className={`text-[11px] leading-tight ${info.color}`}>{info.name}</span>;
   };
 
   // Open team info dialog
@@ -1426,7 +1377,7 @@ export default function Schedule() {
 
         {/* Team Season Stats — Sport-specific */}
         {(() => {
-          const isPreseason = sportStatuses[selectedSport] === 'preseason';
+          const isPreseason = (selectedSport === 'nfl' ? currentSeasonType : dailySportSeasons[selectedSport]?.seasonType) === 1;
           const config = SEASON_STATS_CONFIG[selectedSport] || SEASON_STATS_CONFIG.nfl;
 
           // Build stat rows for a team from scoreboard + details data
@@ -2181,8 +2132,10 @@ export default function Schedule() {
     return (
       <div
         key={game.id || index}
+        id={'matchup-' + game.id}
+        tabIndex={-1}
         className={`
-          glass-card rounded-xl p-3 sm:p-4 transition-all cursor-pointer overflow-hidden ${isExpanded ? '' : 'hover:bg-fg/5'}
+          glass-card scroll-mt-20 rounded-xl p-3 sm:p-4 transition-all cursor-pointer overflow-hidden ${isExpanded ? '' : 'hover:bg-fg/5'}
           ${isLive ? 'ring-1 ring-red-500/30' : ''}
           ${isExpanded ? 'ring-1 ring-white/20' : ''}
         `}
@@ -2309,7 +2262,7 @@ export default function Schedule() {
                   <span className="text-sm text-fg/50">{timeStr}</span>
                   {game.broadcast && (
                     <span className="text-right leading-tight mt-0.5">
-                      <BroadcastIcon broadcast={game.broadcast} />
+                      <BroadcastLogo broadcast={game.broadcast} />
                     </span>
                   )}
                 </>
@@ -2332,7 +2285,7 @@ export default function Schedule() {
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
               {getStatusDisplay(game)}
-              {game.broadcast && !isPast && <BroadcastIcon broadcast={game.broadcast} />}
+              {game.broadcast && !isPast && <BroadcastLogo broadcast={game.broadcast} />}
               {game.notes && (
                 <span className="text-xs text-fg/70 bg-fg/5 px-2 py-0.5 rounded-full font-medium">
                   {game.notes}
@@ -2462,54 +2415,12 @@ export default function Schedule() {
     );
   };
 
-  if (loading) {
-    return <Loading fullScreen />;
+  if (loading && selectedSport === 'nfl') {
+    return <Loading text="Loading NFL schedule…" />;
   }
 
   return (
-    <div className="max-w-3xl mx-auto px-3 sm:px-4 pt-0 sm:py-8 pb-4">
-      {/* Sport Tabs */}
-      <div className="flex gap-2 mb-4 animate-in">
-        {SPORT_TABS.map(sport => (
-          <button
-            key={sport.id}
-            onClick={() => handleSportChange(sport.id)}
-            className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors relative ${
-              selectedSport === sport.id
-                ? 'bg-fg/15 text-fg'
-                : 'bg-fg/5 text-fg/40 hover:text-fg/60'
-            }`}
-          >
-            {sport.name}
-            {sportStatuses[sport.id] === 'active' && (
-              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-500" />
-            )}
-            {sportStatuses[sport.id] === 'preseason' && (
-              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-400" />
-            )}
-          </button>
-        ))}
-      </div>
-
-      {/* Sign up CTA for unauthenticated users */}
-      {!user && (
-        <div className="mb-4 animate-in">
-          <Link
-            to="/login"
-            className="block glass-card rounded-xl p-3 sm:p-4 hover:bg-fg/[0.06] transition-all group"
-          >
-            <div className="flex items-center gap-3">
-              <BrandLogo size="md" className="flex-shrink-0" />
-              <div className="flex-1 min-w-0">
-                <p className="text-fg font-semibold text-sm sm:text-base">Join a Survivor Pool</p>
-                <p className="text-fg/50 text-sm">Sign in to create or join a league and start making picks</p>
-              </div>
-              <ArrowRight className="w-5 h-5 text-fg/30 group-hover:text-fg/60 group-hover:translate-x-0.5 transition-all flex-shrink-0" />
-            </div>
-          </Link>
-        </div>
-      )}
-
+    <>
       {selectedSportTab?.scheduleType === 'daily' ? (
         /* Daily sport rendering (NBA, MLB, NHL, NCAAB) */
         <>
@@ -2521,8 +2432,8 @@ export default function Schedule() {
               </h1>
               {dailySportSeasons[selectedSport] && (
                 <p className="text-fg/60 text-sm sm:text-base mt-1">
-                  {formatSeasonYear(selectedSport, shownDailyYear)}{' '}
-                  {shownDailyYear === dailySportSeasons[selectedSport].season && getSeasonTypeLabel(dailySportSeasons[selectedSport].seasonType)}
+                  {currentOffseason ? 'Offseason' : formatSeasonYear(selectedSport, shownDailyYear)}
+                  {selectedDate === getLocalDateStr() && !currentOffseason && ' ' + getSeasonTypeLabel(dailySportSeasons[selectedSport].seasonType)}
                 </p>
               )}
             </div>
@@ -2583,10 +2494,19 @@ export default function Schedule() {
           ) : liveGames.length === 0 ? (
             <div className="glass-card rounded-xl p-8 sm:p-12 text-center">
               <Calendar className="w-12 h-12 sm:w-16 sm:h-16 text-fg/20 mx-auto mb-4" />
-              <h3 className="text-lg sm:text-xl font-semibold text-fg mb-2">No Games Found</h3>
+              <h3 className="text-lg sm:text-xl font-semibold text-fg mb-2">
+                {currentOffseason ? `${selectedSportTab.name} is in the offseason` : 'No games scheduled'}
+              </h3>
               <p className="text-fg/60 text-sm sm:text-base">
-                No {selectedSportTab?.name} games scheduled for this date
+                {currentOffseason ? 'Choose a date to browse the schedule.' : `No ${selectedSportTab.name} games on this date.`}
               </p>
+              {currentOffseason && nextGameDate && (
+                <button onClick={() => setSelectedDate(nextGameDate)}
+                  className="mx-auto mt-4 flex items-center gap-2 rounded-lg bg-fg/10 px-4 py-2 font-semibold hover:bg-fg/15">
+                  View {new Date(nextGameDate + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} games
+                  <ArrowRight size={16} />
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-6">
@@ -2875,6 +2795,6 @@ export default function Schedule() {
           onClose={() => setStatRankingDialog(null)}
         />
       )}
-    </div>
+    </>
   );
 }

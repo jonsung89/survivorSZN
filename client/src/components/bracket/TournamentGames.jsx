@@ -7,8 +7,7 @@ import { useTheme } from '../../context/ThemeContext';
 import { useThemedLogo, useThemedColor } from '../../utils/logo';
 import useLiveScores from '../../hooks/useLiveScores';
 import useAnimatedScore from '../../hooks/useAnimatedScore';
-import { getSportModule } from '../../sports';
-import { BROADCAST_NETWORKS } from '../../sports/nfl/constants';
+import BroadcastLogo from '../BroadcastLogo';
 import BoxScore from '../BoxScore';
 import Gamecast from '../Gamecast';
 import ShotChart from '../ShotChart';
@@ -108,28 +107,6 @@ const rankPrefix = (team) => {
   const r = Number(team?.ranking?.current);
   if (!Number.isFinite(r) || r <= 0 || r >= 99) return null;
   return <span className="text-fg/50 font-semibold">#{r} </span>;
-};
-
-// Broadcast icon
-const BroadcastIcon = ({ broadcast }) => {
-  const [imgError, setImgError] = useState(false);
-  if (!broadcast) return null;
-  const broadcastUpper = broadcast.toUpperCase();
-  const sportModule = getSportModule(SPORT);
-  const sportNetworks = sportModule?.broadcastNetworks || {};
-  const allNetworks = { ...BROADCAST_NETWORKS, ...sportNetworks };
-  let info = null;
-  for (const [key, value] of Object.entries(allNetworks)) {
-    if (broadcastUpper.includes(key.toUpperCase())) {
-      info = { name: broadcast, ...value };
-      break;
-    }
-  }
-  if (!info) info = { name: broadcast, logo: null, color: 'text-fg/40' };
-  if (info.logo && !imgError) {
-    return <img src={info.logo} alt={info.name} title={info.name} className={`w-5 h-5 object-contain ${info.invert ? 'invert' : ''}`} onError={() => setImgError(true)} />;
-  }
-  return <span className={`text-[11px] leading-tight ${info.color}`}>{info.name}</span>;
 };
 
 // Season stats config for NCAAB
@@ -773,7 +750,7 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
           ) : (
             <span className="text-base sm:text-md text-fg/80">{timeStr}</span>
           )}
-          {!live && !isPast && game.broadcast && <BroadcastIcon broadcast={game.broadcast} />}
+          {!live && !isPast && game.broadcast && <BroadcastLogo broadcast={game.broadcast} />}
         </div>
         {/* Pick Distribution Bar */}
         {(() => {
@@ -1040,7 +1017,7 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
                 <span className="text-sm text-fg/50">{timeStr}</span>
                 {game.broadcast && (
                   <span className="text-right leading-tight mt-0.5">
-                    <BroadcastIcon broadcast={game.broadcast} />
+                    <BroadcastLogo broadcast={game.broadcast} />
                   </span>
                 )}
               </>

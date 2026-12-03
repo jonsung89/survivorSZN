@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
-const { getSport, getProvider } = require('../sports');
+const { getSport } = require('../sports');
+const { getOverview } = require('../services/schedule-overview');
 
 // Middleware to validate sport param and attach provider
 function resolveSport(req, res, next) {
@@ -41,6 +42,24 @@ router.get('/:sport/rankings/:statKey', async (req, res) => {
   }
 });
 
+function validDate(date) {
+  const day = new Date(date + 'T12:00:00Z');
+  return /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === date;
+}
+
+router.get('/overview/:date', async (req, res) => {
+  const { date } = req.params;
+  if (!validDate(date)) return res.status(400).json({ error: 'Invalid schedule date' });
+  try {
+    const leagues = await getOverview(date);
+    if (leagues.every(league => league.unavailable)) return res.status(503).json({ error: 'Schedules unavailable' });
+    res.json({ date, leagues });
+  } catch (error) {
+    console.error('Schedule overview unavailable:', error.message);
+    res.status(503).json({ error: 'Schedules unavailable' });
+  }
+});
+
 router.use('/:sport', resolveSport);
 
 // GET /api/schedule/:sport/season
@@ -60,9 +79,7 @@ router.get('/:sport/season', async (req, res) => {
 router.get('/:sport/date/:date', async (req, res) => {
   try {
     const { date } = req.params;
-    // Validate date format
-    const day = new Date(date + 'T12:00:00Z');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== date) {
+    if (!validDate(date)) {
       return res.status(400).json({ error: 'Invalid date format. Use YYYY-MM-DD' });
     }
 

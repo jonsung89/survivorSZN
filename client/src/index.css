@@ -2,6 +2,41 @@
 @tailwind components;
 @tailwind utilities;
 
+.broadcast-logo {
+  display: inline-block;
+  vertical-align: middle;
+  width: auto;
+  height: 1.5rem;
+  max-width: min(3.5rem, 100%);
+  object-fit: contain;
+}
+
+:root:not(.light) .broadcast-logo[data-tone="slate"] {
+  filter: brightness(1.85);
+}
+
+:root:not(.light) .broadcast-logo[data-tone="dark"] {
+  filter: brightness(0) invert(1);
+}
+
+.light .broadcast-logo[data-tone="white"] {
+  filter: brightness(0);
+}
+
+.today-matchup {
+  container: today-matchup / inline-size;
+}
+
+.today-venue-record {
+  display: none;
+}
+
+@container today-matchup (min-width: 20rem) {
+  .today-venue-record {
+    display: inline;
+  }
+}
+
 /* ── Live Score Animations ──────────────────────────────────────── */
 @keyframes score-pop {
   0% { transform: scale(1); }

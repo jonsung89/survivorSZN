@@ -82,6 +82,22 @@ function fetchScoreboard(url, ttl = 30000) {
   });
 }
 
+// Compare league calendar days, including the first and last day of the season.
+const leagueDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' });
+function isOffseason(league, day) {
+  const season = league?.season;
+  const start = Date.parse(season?.startDate || league?.calendarStartDate);
+  const end = Date.parse(season?.endDate || league?.calendarEndDate);
+  return Number(season?.type?.type) === 4 ||
+    (Number.isFinite(start) && day < leagueDay.format(start)) ||
+    (Number.isFinite(end) && day > leagueDay.format(end));
+}
+
+function datedScoreboardUrl(apiBase, date, collegeBasketball) {
+  return apiBase + '/scoreboard?dates=' + date.replaceAll('-', '') +
+    (collegeBasketball ? '&groups=50&limit=500' : '');
+}
+
 function clearCache() {
   cache.clear();
 }
@@ -123,4 +139,4 @@ const parseBoxscoreSeasonStats = (boxscore) => {
   };
 };
 
-module.exports = { fetchWithCache, fetchScoreboard, clearCache, parseBoxscoreSeasonStats };
+module.exports = { fetchWithCache, fetchScoreboard, datedScoreboardUrl, isOffseason, clearCache, parseBoxscoreSeasonStats };

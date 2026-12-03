@@ -51,7 +51,7 @@ router.get('/:sport/season', async (req, res) => {
     res.json({ success: true, sport: req.params.sport, ...season });
   } catch (error) {
     console.error(`Error getting ${req.params.sport} season:`, error.message);
-    res.status(500).json({ error: `Failed to get current season for ${req.params.sport}` });
+    res.status(503).json({ error: `Failed to get current season for ${req.params.sport}` });
   }
 });
 
@@ -61,7 +61,8 @@ router.get('/:sport/date/:date', async (req, res) => {
   try {
     const { date } = req.params;
     // Validate date format
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    const day = new Date(date + 'T12:00:00Z');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== date) {
       return res.status(400).json({ error: 'Invalid date format. Use YYYY-MM-DD' });
     }
 
@@ -69,7 +70,7 @@ router.get('/:sport/date/:date', async (req, res) => {
     res.json({ success: true, sport: req.params.sport, date, games });
   } catch (error) {
     console.error(`Error getting ${req.params.sport} schedule for ${req.params.date}:`, error.message);
-    res.status(500).json({ error: `Failed to get schedule for ${req.params.sport}` });
+    res.status(503).json({ error: `Failed to get schedule for ${req.params.sport}` });
   }
 });
 

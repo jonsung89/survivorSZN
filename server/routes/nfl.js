@@ -23,7 +23,7 @@ router.get('/season', async (req, res) => {
     res.json({ ...seasonInfo, isSeasonOver });
   } catch (error) {
     console.error('Get season error:', error);
-    res.status(500).json({ error: 'Failed to get season info' });
+    res.status(503).json({ error: 'Failed to get season info' });
   }
 });
 
@@ -39,9 +39,9 @@ router.post('/clear-cache', async (req, res) => {
 });
 
 // Get all teams
-router.get('/teams', (req, res) => {
+router.get('/teams', async (req, res) => {
   try {
-    const teams = getTeams();
+    const teams = await getTeams();
     res.json(teams);
   } catch (error) {
     console.error('Get teams error:', error);
@@ -123,14 +123,19 @@ router.get('/schedule/:week', async (req, res) => {
     console.log('Season query:', season);
     console.log('SeasonType query:', seasonType);
     
-    const weekNum = parseInt(week);
-    const seasonTypeNum = parseInt(seasonType) || 2;
+    const weekNum = Number(week);
+    const seasonTypeNum = Number(seasonType ?? 2);
+    if (!Number.isInteger(weekNum) || (season !== undefined && !/^\d{4}$/.test(season))) {
+      return res.status(400).json({ error: 'Invalid week or season' });
+    }
     
     console.log('Parsed weekNum:', weekNum);
     console.log('Parsed seasonTypeNum:', seasonTypeNum);
     
     // Validate week number based on season type
-    if (seasonTypeNum === 2) {
+    if (seasonTypeNum === 1) {
+      if (!Number.isInteger(weekNum) || weekNum < 1 || weekNum > 5) return res.status(400).json({ error: 'Invalid preseason week' });
+    } else if (seasonTypeNum === 2) {
       // Regular season: weeks 1-18
       if (isNaN(weekNum) || weekNum < 1 || weekNum > 18) {
         return res.status(400).json({ error: 'Invalid week number for regular season (1-18)' });
@@ -144,8 +149,7 @@ router.get('/schedule/:week', async (req, res) => {
       return res.status(400).json({ error: 'Invalid season type' });
     }
 
-    const seasonInfo = await getCurrentSeason();
-    const targetSeason = season ? parseInt(season) : seasonInfo.season;
+    const targetSeason = season ? parseInt(season) : (await getCurrentSeason()).season;
     
     console.log('Target season:', targetSeason);
     console.log('Calling getWeekSchedule with:', targetSeason, weekNum, seasonTypeNum);
@@ -163,7 +167,7 @@ router.get('/schedule/:week', async (req, res) => {
     });
   } catch (error) {
     console.error('Get schedule error:', error);
-    res.status(500).json({ error: 'Failed to get schedule' });
+    res.status(503).json({ error: 'Failed to get schedule' });
   }
 });
 
@@ -181,7 +185,7 @@ router.get('/schedule', async (req, res) => {
     });
   } catch (error) {
     console.error('Get current schedule error:', error);
-    res.status(500).json({ error: 'Failed to get current schedule' });
+    res.status(503).json({ error: 'Failed to get current schedule' });
   }
 });
 

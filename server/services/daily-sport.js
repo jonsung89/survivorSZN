@@ -1,7 +1,7 @@
 // Daily Sport Factory - Creates a service for any date-based ESPN sport
 // All ESPN sports follow the same API patterns for scoreboard, teams, and summary endpoints
 
-const { fetchWithCache } = require('./espn');
+const { fetchWithCache, fetchScoreboard } = require('./espn');
 
 const TEAMS_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
 const GAME_DETAILS_CACHE_TTL = 2 * 60 * 1000; // 2 minutes
@@ -11,6 +11,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
   // Track previous team ranks to compute movement between schedule refreshes.
   let teamRankSnapshotCache = new Map();
   let standingsRanksCache = null;
+  let standingsRanksCacheSeason;
   let standingsRanksCacheTime = 0;
 
   const CORE_STANDINGS_CONFIG = {
@@ -59,7 +60,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
     const cfg = CORE_STANDINGS_CONFIG[sportName];
     if (!cfg) return new Map();
 
-    if (standingsRanksCache && Date.now() - standingsRanksCacheTime < TEAM_CONTEXT_CACHE_TTL) {
+    if (standingsRanksCacheSeason === season && standingsRanksCache && Date.now() - standingsRanksCacheTime < TEAM_CONTEXT_CACHE_TTL) {
       return standingsRanksCache;
     }
 
@@ -98,9 +99,11 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
       }
     } catch (error) {
       console.warn(`[${sportName}] standings rank map unavailable:`, error.message);
+      return rankMap;
     }
 
     standingsRanksCache = rankMap;
+    standingsRanksCacheSeason = season;
     standingsRanksCacheTime = Date.now();
     return rankMap;
   };
@@ -109,26 +112,10 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
    * Get current season info from ESPN scoreboard (no date param = today)
    */
   const getCurrentSeason = async () => {
-    try {
-      const data = await fetchWithCache(`${apiBase}/scoreboard`);
-      const league = data.leagues?.[0];
-      const today = new Date();
-      const dateStr = today.toISOString().split('T')[0]; // YYYY-MM-DD
-
-      return {
-        season: league?.season?.year || today.getFullYear(),
-        seasonType: league?.season?.type?.type || 1,
-        date: dateStr
-      };
-    } catch (error) {
-      console.error(`[${sportName}] getCurrentSeason error:`, error.message);
-      const today = new Date();
-      return {
-        season: today.getFullYear(),
-        seasonType: 1,
-        date: today.toISOString().split('T')[0]
-      };
-    }
+    const data = await fetchScoreboard(`${apiBase}/scoreboard`);
+    const season = data.leagues?.[0]?.season;
+    if (!season?.year || !season.type?.type) throw new Error(`Missing ${sportName} season information`);
+    return { season: season.year, seasonType: season.type.type, date: data.day?.date || new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date()) };
   };
 
   /**
@@ -139,18 +126,19 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
     try {
       // Convert YYYY-MM-DD to YYYYMMDD for ESPN
       const espnDate = dateStr.replace(/-/g, '');
-      const url = `${apiBase}/scoreboard?dates=${espnDate}`;
+      const groups = sportName === 'NCAAB' ? '&groups=50&limit=500' : '';
+      const url = `${apiBase}/scoreboard?dates=${espnDate}${groups}`;
       console.log(`[${sportName}] Fetching schedule for ${dateStr}: ${url}`);
-      const data = await fetchWithCache(url, cacheTtl);
+      const data = await fetchScoreboard(url, cacheTtl);
 
-      if (!data.events) {
+      if (!data.events.length) {
         console.log(`[${sportName}] No events found for ${dateStr}`);
         return [];
       }
 
       console.log(`[${sportName}] Found ${data.events.length} games for ${dateStr}`);
-      const currentSeason = await getCurrentSeason();
-      const standingsRanksMap = await getStandingsRankMaps(currentSeason.season);
+      const season = data.events[0].season?.year || data.leagues?.[0]?.season?.year;
+      const standingsRanksMap = season ? await getStandingsRankMaps(season) : new Map();
 
       // Fetch lightweight per-team context once (standing summary, etc.)
       const uniqueTeamIds = [
@@ -163,7 +151,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
         ),
       ];
       const teamContextEntries = await Promise.all(
-        uniqueTeamIds.map(async (teamId) => {
+        (sportName === 'NCAAB' ? [] : uniqueTeamIds).map(async (teamId) => {
           try {
             const teamData = await fetchWithCache(
               `${apiBase}/teams/${teamId}`,
@@ -190,11 +178,10 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
         const awayCompetitor = competition?.competitors?.find(c => c.homeAway === 'away');
 
         const parseScore = (competitor) => {
-          if (!competitor?.score) return null;
-          if (typeof competitor.score === 'object') {
-            return parseInt(competitor.score.displayValue || competitor.score.value || 0);
-          }
-          return parseInt(competitor.score) || 0;
+          const score = competitor?.score;
+          const value = typeof score === 'object' ? (score?.displayValue ?? score?.value) : score;
+          const number = parseInt(value, 10);
+          return Number.isFinite(number) ? number : null;
         };
 
         const getRecord = (competitor) => {
@@ -244,7 +231,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
             alternateColor: competitor.team.alternateColor ? `#${competitor.team.alternateColor}` : null,
             score: parseScore(competitor),
             record: getRecord(competitor),
-            standingSummary: teamContext.standingSummary || null,
+            standingSummary: competitor.team.standingSummary || teamContext.standingSummary || null,
             standingsRanks,
             ranking: {
               current: currentRank,
@@ -276,14 +263,14 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
           };
         };
 
-        const statusType = competition?.status?.type;
+        const statusType = competition?.status?.type || event.status?.type;
 
         return {
           id: event.id,
           date: event.date,
           name: event.name,
           shortName: event.shortName,
-          status: statusType?.name || 'STATUS_SCHEDULED',
+          status: statusType?.name || 'STATUS_UNKNOWN',
           statusDetail: statusType?.shortDetail || '',
           period: competition?.status?.period || null,
           clock: competition?.status?.displayClock || null,
@@ -300,8 +287,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
       teamRankSnapshotCache = nextRankSnapshot;
       return games;
     } catch (error) {
-      console.error(`[${sportName}] getScheduleByDate error:`, error.message);
-      return [];
+      throw error;
     }
   };
 
@@ -688,7 +674,6 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
    * Get league-wide stat rankings for a given stat key.
    * Fetches all teams' statistics, caches the batch for 1 hour,
    * then returns the requested stat sorted by ESPN's rank.
-   * Disabled for NCAAB (350+ teams = too many API calls).
    */
   const LEAGUE_RANKINGS_CACHE_TTL = 60 * 60 * 1000; // 1 hour
   let leagueRankingsCache = null;

@@ -3,8 +3,10 @@ const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
-const { db } = require('../db/supabase');
+const { db, transaction } = require('../db/supabase');
+const { savePick, changeStrikes, PickError } = require('../services/survivor');
 const { authMiddleware, optionalAuth } = require('../middleware/auth');
+const { getFinalBoards, winners: bracketWinners } = require('../services/bracket-leaderboard');
 const { getProvider } = require('../sports');
 
 // Helper to get user from Firebase UID
@@ -67,17 +69,19 @@ router.post('/', authMiddleware, async (req, res) => {
     const memberId = uuidv4();
     const inviteCode = generateInviteCode();
 
-    // Create league with invite code and sport
-    await db.run(`
-      INSERT INTO leagues (id, name, password_hash, password_plain, commissioner_id, max_strikes, start_week, season, invite_code, sport_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-    `, [leagueId, name.trim(), passwordHash, password || null, user.id, maxStrikes, startWeek, season, inviteCode, sportId]);
+    await transaction(async client => {
+      // Create league with invite code and sport
+      await client.query(`
+        INSERT INTO leagues (id, name, password_hash, password_plain, commissioner_id, max_strikes, start_week, season, invite_code, sport_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `, [leagueId, name.trim(), passwordHash, password || null, user.id, maxStrikes, startWeek, season, inviteCode, sportId]);
 
-    // Add commissioner as first member
-    await db.run(`
-      INSERT INTO league_members (id, league_id, user_id, status)
-      VALUES ($1, $2, $3, 'active')
-    `, [memberId, leagueId, user.id]);
+      // Add commissioner as first member
+      await client.query(`
+        INSERT INTO league_members (id, league_id, user_id, status)
+        VALUES ($1, $2, $3, 'active')
+      `, [memberId, leagueId, user.id]);
+    });
 
     res.json({
       success: true,
@@ -459,11 +463,12 @@ router.get('/my-leagues', authMiddleware, async (req, res) => {
     const survivorLeagueIds = concludedLeagues
       .filter(l => (l.sport_id || 'nfl') !== 'ncaab' && parseInt(l.active_count) > 0)
       .map(l => l.id);
-    const bracketLeagueIds = concludedLeagues
+    const bracketLeagueIds = leagues
       .filter(l => (l.sport_id || 'nfl') === 'ncaab')
       .map(l => l.id);
 
-    let winnersMap = {};
+    const winnersMap = {};
+    const finalRanks = new Map();
 
     // NFL survivor winners: active members
     if (survivorLeagueIds.length > 0) {
@@ -490,31 +495,19 @@ router.get('/my-leagues', authMiddleware, async (req, res) => {
     // Bracket winners: top-scoring submitted bracket per league
     if (bracketLeagueIds.length > 0) {
       try {
-        const winners = await db.getAll(`
-          SELECT DISTINCT ON (bc.league_id) bc.league_id, u.display_name, b.user_id
-          FROM brackets b
-          JOIN bracket_challenges bc ON b.challenge_id = bc.id
-          JOIN users u ON b.user_id = u.id
-          WHERE bc.league_id = ANY($1) AND b.is_submitted = true
-          ORDER BY bc.league_id, b.total_score DESC, b.tiebreaker_value ASC
-        `, [bracketLeagueIds]);
-
-        winners.forEach(w => {
-          if (!winnersMap[w.league_id]) winnersMap[w.league_id] = [];
-          winnersMap[w.league_id].push({
-            displayName: w.display_name,
-            isMe: w.user_id === user.id
-          });
-        });
+        const boards = await getFinalBoards(bracketLeagueIds);
+        for (const [id, board] of Object.entries(boards)) {
+          for (const entry of board) finalRanks.set(entry.bracketId, entry);
+          winnersMap[id] = bracketWinners(board).map(w => ({ displayName: w.displayName, isMe: w.userId === user.id }));
+        }
       } catch (winnerError) {
         console.error('Failed to get bracket winners:', winnerError);
       }
     }
 
     // Batch-fetch bracket stats for bracket leagues
-    const allBracketLeagueIds = leagues.filter(l => (l.sport_id || 'nfl') === 'ncaab').map(l => l.id);
     let bracketStatsMap = {};
-    if (allBracketLeagueIds.length > 0) {
+    if (bracketLeagueIds.length > 0) {
       try {
         // Get all user brackets with score, submission status, pick count, and rank
         const bracketStats = await db.getAll(`
@@ -535,7 +528,7 @@ router.get('/my-leagues', authMiddleware, async (req, res) => {
           JOIN brackets b ON b.challenge_id = bc.id AND b.user_id = $2
           WHERE bc.league_id = ANY($1)
           ORDER BY b.total_score DESC
-        `, [allBracketLeagueIds, user.id]);
+        `, [bracketLeagueIds, user.id]);
 
         bracketStats.forEach(bs => {
           if (!bracketStatsMap[bs.league_id]) {
@@ -551,11 +544,11 @@ router.get('/my-leagues', authMiddleware, async (req, res) => {
             id: bs.bracket_id,
             name: bs.bracket_name,
             bracketNumber: bs.bracket_number,
-            score: bs.total_score || 0,
+            score: finalRanks.get(bs.bracket_id)?.totalScore ?? bs.total_score ?? 0,
             isSubmitted: bs.is_submitted,
             pickCount,
             totalPicks: 63,
-            rank: bs.is_submitted ? (parseInt(bs.ahead_count) + 1) : null,
+            rank: finalRanks.get(bs.bracket_id)?.rank ?? (bs.is_submitted ? Number(bs.ahead_count) + 1 : null),
           });
         });
       } catch (bracketError) {
@@ -567,7 +560,7 @@ router.get('/my-leagues', authMiddleware, async (req, res) => {
       success: true,
       leagues: leagues.map(l => {
         const seasonKey = `${l.sport_id || 'nfl'}_${l.season}`;
-        const seasonOver = seasonOverCache[seasonKey] || false;
+        const seasonOver = Boolean(seasonOverCache[seasonKey] || (l.sport_id === 'ncaab' && winnersMap[l.id]));
         return {
           id: l.id,
           name: l.name,
@@ -626,16 +619,9 @@ router.get('/:leagueId/members-summary', authMiddleware, async (req, res) => {
     // Determine winners based on sport type
     let winnerUserIds = new Set();
     if (sportId === 'ncaab') {
-      // Bracket: top scorer
-      const topBracket = await db.getOne(`
-        SELECT b.user_id FROM brackets b
-        JOIN bracket_challenges bc ON b.challenge_id = bc.id
-        WHERE bc.league_id = $1 AND b.is_submitted = true
-        ORDER BY b.total_score DESC, b.tiebreaker_value ASC
-        LIMIT 1
-      `, [leagueId]);
-      if (topBracket) winnerUserIds.add(topBracket.user_id);
-    } else {
+      const boards = await getFinalBoards([leagueId]);
+      winnerUserIds = new Set(bracketWinners(boards[leagueId]).map(w => w.userId));
+    } else if (await getProvider(sportId).isSeasonOver(league.season)) {
       // Survivor: active members are winners (for past seasons)
       members.filter(m => m.status === 'active').forEach(m => winnerUserIds.add(m.user_id));
     }
@@ -891,23 +877,17 @@ router.put('/:leagueId/settings', authMiddleware, async (req, res) => {
     updates.push(`updated_at = NOW()`);
     params.push(leagueId);
 
-    await db.run(`UPDATE leagues SET ${updates.join(', ')} WHERE id = $${paramIndex}`, params);
-
-    // Log the action
-    try {
-      await db.run(`
-        INSERT INTO commissioner_actions (id, league_id, performed_by, action, reason, created_at)
-        VALUES ($1, $2, $3, $4, $5, NOW())
-      `, [
-        require('uuid').v4(),
-        leagueId,
-        user.id,
-        'settings_changed',
-        changes.join(', ')
-      ]);
-    } catch (logError) {
-      console.log('Could not log action:', logError.message);
-    }
+    await transaction(async client => {
+      await client.query(`UPDATE leagues SET ${updates.join(', ')} WHERE id = $${paramIndex}`, params);
+      if (updates.some(update => update.startsWith('max_strikes ='))) {
+        await client.query(`UPDATE league_members SET status=CASE WHEN strikes >= $2 THEN 'eliminated' ELSE 'active' END
+          WHERE league_id=$1 AND status IS DISTINCT FROM CASE WHEN strikes >= $2 THEN 'eliminated' ELSE 'active' END`,
+          [leagueId, maxStrikes]);
+      }
+      await client.query(
+        'INSERT INTO commissioner_actions(league_id,performed_by,action,reason) VALUES($1,$2,$3,$4)',
+        [leagueId, user.id, 'settings_changed', changes.join(', ')]);
+    });
 
     res.json({ success: true, message: 'Settings updated' });
   } catch (error) {
@@ -1025,56 +1005,26 @@ router.post('/:leagueId/members/:memberId/strikes', authMiddleware, async (req, 
       return res.status(403).json({ error: 'Only the commissioner can modify strikes' });
     }
 
-    const member = await db.getOne(`
-      SELECT lm.*, u.display_name FROM league_members lm
-      JOIN users u ON u.id = lm.user_id
-      WHERE lm.id = $1 AND lm.league_id = $2
-    `, [memberId, leagueId]);
-
-    if (!member) {
-      return res.status(404).json({ error: 'Member not found' });
-    }
-
-    let newStrikes = member.strikes;
-    let newStatus = member.status;
-
-    if (action === 'add') {
-      newStrikes = Math.min(member.strikes + 1, league.max_strikes);
-      if (newStrikes >= league.max_strikes) {
-        newStatus = 'eliminated';
+    if (!['add', 'remove'].includes(action)) return res.status(400).json({ error: 'Invalid strike action' });
+    const result = await transaction(async client => {
+      const { rows: [settings] } = await client.query('SELECT commissioner_id,max_strikes FROM leagues WHERE id=$1 FOR SHARE', [leagueId]);
+      if (settings?.commissioner_id !== user.id) return null;
+      const { rows: [member] } = await client.query(
+        `SELECT lm.*,u.display_name FROM league_members lm JOIN users u ON u.id=lm.user_id
+         WHERE lm.id=$1 AND lm.league_id=$2 FOR UPDATE OF lm`, [memberId, leagueId]);
+      if (!member) return null;
+      const delta = action === 'remove' ? -1 : Number(member.strikes < settings.max_strikes);
+      const changed = await changeStrikes(client, member, delta, settings.max_strikes);
+      if (changed.strikes !== member.strikes) {
+        await client.query(
+          `INSERT INTO commissioner_actions(league_id,performed_by,action,target_user_id,target_user_name,week,reason)
+           VALUES($1,$2,$3,$4,$5,$6,$7)`,
+          [leagueId, user.id, action === 'add' ? 'strike_added' : 'strike_removed', member.user_id, member.display_name, week || null, reason || null]);
       }
-    } else if (action === 'remove') {
-      newStrikes = Math.max(member.strikes - 1, 0);
-      if (newStrikes < league.max_strikes && member.status === 'eliminated') {
-        newStatus = 'active';
-      }
-    } else {
-      return res.status(400).json({ error: 'Invalid action. Use "add" or "remove"' });
-    }
-
-    await db.run(`
-      UPDATE league_members SET strikes = $1, status = $2 WHERE id = $3
-    `, [newStrikes, newStatus, memberId]);
-
-    // Log the action
-    try {
-      await db.run(`
-        INSERT INTO commissioner_actions (id, league_id, performed_by, action, target_user_id, target_user_name, week, reason, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
-      `, [
-        require('uuid').v4(),
-        leagueId,
-        user.id,
-        action === 'add' ? 'strike_added' : 'strike_removed',
-        member.user_id,
-        member.display_name,
-        week || null,
-        reason || null
-      ]);
-    } catch (logError) {
-      // Log error but don't fail the request - table might not exist yet
-      console.log('Could not log action (table may not exist):', logError.message);
-    }
+      return changed;
+    });
+    if (!result) return res.status(404).json({ error: 'Member not found' });
+    const { strikes: newStrikes, status: newStatus } = result;
 
     res.json({ 
       success: true, 
@@ -1143,171 +1093,13 @@ router.post('/:leagueId/members/:memberId/pick', authMiddleware, async (req, res
     if (!user) return res.status(404).json({ error: 'User not found' });
 
     const { leagueId, memberId } = req.params;
-    const { week, teamId, reason, pickNumber = 1 } = req.body;
+    const { week, teamId, teamIds, reason, pickNumber = 1 } = req.body;
 
-    if (!week || !teamId) {
-      return res.status(400).json({ error: 'Week and teamId are required' });
-    }
-
-    const weekNum = parseInt(week);
-
-    if (pickNumber !== 1 && pickNumber !== 2) {
-      return res.status(400).json({ error: 'Pick number must be 1 or 2' });
-    }
-
-    const league = await db.getOne('SELECT * FROM leagues WHERE id = $1', [leagueId]);
-    
-    if (!league) {
-      return res.status(404).json({ error: 'League not found' });
-    }
-
-    if (league.commissioner_id !== user.id) {
-      return res.status(403).json({ error: 'Only the commissioner can set picks for members' });
-    }
-
-    // Validate week using sport provider
-    const commPickProvider = getProvider(league.sport_id || 'nfl');
-    const weekValidation = commPickProvider.validatePeriod(weekNum, league);
-    if (!weekValidation.valid) {
-      return res.status(400).json({ error: weekValidation.error });
-    }
-
-    // Check if this is a double pick week
-    const doublePickWeeks = league.double_pick_weeks || [];
-    const isDoublePick = doublePickWeeks.includes(parseInt(week));
-    
-    // Validate pickNumber for non-double weeks
-    if (pickNumber === 2 && !isDoublePick) {
-      return res.status(400).json({ error: 'This week only requires one pick' });
-    }
-
-    const member = await db.getOne(`
-      SELECT lm.*, u.display_name FROM league_members lm
-      JOIN users u ON u.id = lm.user_id
-      WHERE lm.id = $1 AND lm.league_id = $2
-    `, [memberId, leagueId]);
-
-    if (!member) {
-      return res.status(404).json({ error: 'Member not found' });
-    }
-
-    // Check if team was already used by this player in a different week
-    const existingUse = await db.getOne(`
-      SELECT * FROM picks 
-      WHERE league_id = $1 AND user_id = $2 AND team_id = $3 AND week != $4
-    `, [leagueId, member.user_id, teamId, week]);
-
-    if (existingUse) {
-      return res.status(400).json({ error: `This player already used this team in Week ${existingUse.week}` });
-    }
-
-    // Check if this team is already used as the OTHER pick this same week
-    const otherPickNumber = pickNumber === 1 ? 2 : 1;
-    const otherPick = await db.getOne(`
-      SELECT * FROM picks 
-      WHERE league_id = $1 AND user_id = $2 AND week = $3 AND pick_number = $4
-    `, [leagueId, member.user_id, week, otherPickNumber]);
-
-    if (otherPick && otherPick.team_id === teamId) {
-      return res.status(400).json({ error: 'Cannot pick the same team twice in one week' });
-    }
-
-    // Get the game for this team and week
-    const setPickProvider = getProvider(league.sport_id || 'nfl');
-    const { season } = await setPickProvider.getCurrentSeason();
-    let gameId = null;
-    let teamGame = null;
-
-    // Convert frontend weeks to provider format
-    const { espnWeek, seasonType } = setPickProvider.getProviderPeriodParams(parseInt(week));
-
-    try {
-      const games = await setPickProvider.getSchedule(season, espnWeek, seasonType);
-      teamGame = games.find(g => 
-        String(g.homeTeam?.id) === String(teamId) || String(g.awayTeam?.id) === String(teamId)
-      );
-      if (teamGame) {
-        gameId = teamGame.id;
-      }
-    } catch (e) {
-      console.log('Could not find game for team/week:', e.message);
-    }
-
-    // Determine result if game is completed
-    let result = 'pending';
-    if (teamGame && teamGame.status === 'STATUS_FINAL') {
-      // Game is completed - determine if the picked team won
-      const isHome = String(teamGame.homeTeam?.id) === String(teamId);
-      const homeScore = parseInt(teamGame.homeTeam?.score) || 0;
-      const awayScore = parseInt(teamGame.awayTeam?.score) || 0;
-      
-      if (isHome) {
-        result = homeScore > awayScore ? 'win' : 'loss';
-      } else {
-        result = awayScore > homeScore ? 'win' : 'loss';
-      }
-      // Handle ties as loss in survivor (rare but possible)
-      if (homeScore === awayScore) {
-        result = 'loss';
-      }
-    }
-
-    // Check if pick exists for this week AND pick_number
-    const existingPick = await db.getOne(`
-      SELECT * FROM picks WHERE league_id = $1 AND user_id = $2 AND week = $3 AND pick_number = $4
-    `, [leagueId, member.user_id, week, pickNumber]);
-
-    if (existingPick) {
-      // Update existing pick
-      await db.run(`
-        UPDATE picks SET team_id = $1, game_id = $2, result = $3, updated_at = NOW()
-        WHERE id = $4
-      `, [teamId, gameId, result, existingPick.id]);
-    } else {
-      // Create new pick
-      const pickId = require('uuid').v4();
-      await db.run(`
-        INSERT INTO picks (id, league_id, user_id, week, team_id, game_id, result, pick_number)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-      `, [pickId, leagueId, member.user_id, week, teamId, gameId, result, pickNumber]);
-    }
-
-    // If the pick resulted in a loss, add a strike
-    if (result === 'loss') {
-      const memberData = await db.getOne('SELECT strikes, status FROM league_members WHERE id = $1', [memberId]);
-      const newStrikes = Math.min((memberData.strikes || 0) + 1, league.max_strikes);
-      const newStatus = newStrikes >= league.max_strikes ? 'eliminated' : memberData.status;
-      
-      await db.run(`
-        UPDATE league_members SET strikes = $1, status = $2 WHERE id = $3
-      `, [newStrikes, newStatus, memberId]);
-    }
-
-    // Log the action
-    try {
-      await db.run(`
-        INSERT INTO commissioner_actions (id, league_id, performed_by, action, target_user_id, target_user_name, week, team_id, reason, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
-      `, [
-        require('uuid').v4(),
-        leagueId,
-        user.id,
-        'pick_set',
-        member.user_id,
-        member.display_name,
-        week,
-        teamId,
-        reason || null
-      ]);
-    } catch (logError) {
-      console.log('Could not log action:', logError.message);
-    }
-
-    res.json({ 
-      success: true, 
-      message: `Pick set for ${member.display_name} - Week ${week}`
-    });
+    if (!teamId && !teamIds) return res.status(400).json({ error: 'Team is required' });
+    await savePick({ leagueId, memberId, actor: user.id, week: Number(week), teamId: String(teamId), teamIds, pickNumber, reason });
+    res.json({ success: true, message: `Pick saved for Week ${week}` });
   } catch (error) {
+    if (error instanceof PickError) return res.status(error.status).json({ error: error.message });
     console.error('Set member pick error:', error);
     res.status(500).json({ error: 'Failed to set pick' });
   }
@@ -1336,14 +1128,18 @@ router.get('/:leagueId/standings', authMiddleware, async (req, res) => {
 
     // Get current week using league's sport provider
     const standingsProvider = getProvider(league.sport_id || 'nfl');
-    const { season, week: currentWeek } = await standingsProvider.getCurrentSeason();
-    const targetWeek = week ? parseInt(week) : currentWeek;
+    const current = await standingsProvider.getCurrentSeason();
+    const currentWeek = league.season < current.season ? 23 : standingsProvider.espnToAppWeek(current.week, current.seasonType);
+    const targetWeek = week ? Number(week) : currentWeek;
+    if (!Number.isInteger(targetWeek) || targetWeek < 1 || targetWeek > standingsProvider.getMaxPeriod()) {
+      return res.status(400).json({ error: 'Invalid week' });
+    }
 
     // Get schedule for the target week to determine game status
     const { espnWeek, seasonType } = standingsProvider.getProviderPeriodParams(targetWeek);
     let weekGames = [];
     try {
-      weekGames = await standingsProvider.getSchedule(season, espnWeek, seasonType);
+      weekGames = await standingsProvider.getSchedule(league.season, espnWeek, seasonType);
       console.log(`Fetched ${weekGames.length} games for week ${targetWeek} (ESPN: week ${espnWeek}, seasonType ${seasonType})`);
     } catch (e) {
       console.error('Failed to get week schedule:', e);
@@ -1378,9 +1174,7 @@ router.get('/:leagueId/standings', authMiddleware, async (req, res) => {
     }
 
     const allPicks = await db.getAll(`
-      SELECT p.*, u.display_name
-      FROM picks p
-      LEFT JOIN users u ON p.user_id = u.id
+      SELECT p.* FROM picks p
       WHERE p.league_id = $1 AND p.week <= $2
       ORDER BY p.week ASC, p.pick_number ASC
     `, [leagueId, targetWeek]);
@@ -1398,6 +1192,18 @@ router.get('/:leagueId/standings', authMiddleware, async (req, res) => {
       });
     }
 
+    const misses = await db.getAll(
+      `SELECT m.user_id, p.week, count(*)::int AS count FROM survivor_missed_picks p
+       JOIN league_members m ON m.id=p.member_id WHERE m.league_id=$1 AND p.week <= $2 GROUP BY m.user_id,p.week`,
+      [leagueId,targetWeek]);
+    const missedByWeek = new Map(misses.map(m => [m.user_id + '/' + m.week, m.count]));
+
+    const adjustments = await db.getAll(`SELECT target_user_id,week,
+        sum(CASE WHEN action='strike_added' THEN 1 ELSE -1 END)::int AS delta
+      FROM commissioner_actions WHERE league_id=$1 AND week <= $2 AND action IN ('strike_added','strike_removed')
+      GROUP BY target_user_id,week`, [leagueId,targetWeek]);
+    const adjustmentsByWeek = new Map(adjustments.map(a => [a.target_user_id + '/' + a.week, a.delta]));
+
     // Determine which picks to show based on game status
     const result = standings.map(member => {
       const picks = {};
@@ -1406,20 +1212,20 @@ router.get('/:leagueId/standings', authMiddleware, async (req, res) => {
         const weekPicks = memberPicks[member.user_id]?.[w] || [];
         const isDoublePick = doublePickWeeks.includes(w);
         
+        const missed = missedByWeek.get(member.user_id + '/' + w) || 0;
+        const adjustment = adjustmentsByWeek.get(member.user_id + '/' + w) || 0;
         if (weekPicks.length === 0) {
-          picks[w] = { status: 'no_pick', visible: true, picks: [] };
+          picks[w] = { missed, adjustment, status: 'no_pick', visible: true, picks: [] };
           continue;
         }
 
         // Process each pick for this week
-        const isCurrentWeek = w === targetWeek;
+        const isCurrentWeek = w >= currentWeek;
         const processedPicks = weekPicks.map(pick => {
-          const game = weekGames.find(g => 
-            String(g.homeTeam?.id) === String(pick.teamId) || String(g.awayTeam?.id) === String(pick.teamId)
-          );
+          const game = w === targetWeek && weekGames.find(g => g.id === pick.gameId);
 
           // Determine visibility
-          let visible = true;
+          let visible = !isCurrentWeek || pick.result !== 'pending';
           if (isCurrentWeek && game) {
             const gameStart = new Date(game.date);
             visible = gameStart <= now;
@@ -1432,6 +1238,7 @@ router.get('/:leagueId/standings', authMiddleware, async (req, res) => {
           
           return {
             teamId: pick.teamId,
+            gameId: pick.gameId,
             result: pick.result,
             visible,
             pickNumber: pick.pickNumber,
@@ -1442,7 +1249,9 @@ router.get('/:leagueId/standings', authMiddleware, async (req, res) => {
         // For backward compatibility, also include top-level fields from first pick
         const firstPick = processedPicks[0];
         picks[w] = {
+          missed, adjustment,
           teamId: firstPick?.teamId,
+          gameId: firstPick?.gameId,
           result: firstPick?.result,
           visible: firstPick?.visible ?? true,
           gameStatus: firstPick?.gameStatus,
@@ -1467,6 +1276,10 @@ router.get('/:leagueId/standings', authMiddleware, async (req, res) => {
       };
     });
 
+    const visibleTeams = new Set(result.flatMap(member =>
+      (member.picks[targetWeek]?.picks || []).map(pick => pick.teamId).filter(Boolean)));
+    const gameStatuses = Object.fromEntries(await Promise.all([...visibleTeams].map(async teamId =>
+      [teamId, await standingsProvider.getTeamGameStatus(teamId, targetWeek, league.season, weekGames)])));
     res.json({
       success: true,
       leagueId,
@@ -1476,6 +1289,7 @@ router.get('/:leagueId/standings', authMiddleware, async (req, res) => {
       targetWeek,
       maxStrikes: league.max_strikes,
       doublePickWeeks,
+      gameStatuses,
       standings: result
     });
   } catch (error) {

@@ -1,3 +1,4 @@
+import useDailySchedule from '../../hooks/useDailySchedule';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, X, ChevronDown, TrendingUp, TrendingDown, Minus, Target, Users, Info, Check } from 'lucide-react';
@@ -146,8 +147,7 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
   const tl = useThemedLogo();
   const tc = useThemedColor();
   const [selectedDate, setSelectedDate] = useState(getLocalDateStr);
-  const [dailySchedule, setDailySchedule] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const { games: dailySchedule, loading, error: scheduleError, retry } = useDailySchedule(SPORT, selectedDate);
   const [dialogGame, setDialogGame] = useState(null);
   const [gameDetails, setGameDetails] = useState({});
   const [detailsLoading, setDetailsLoading] = useState(false);
@@ -477,7 +477,9 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
 
   // Live scores
   const liveData = useLiveScores(SPORT, selectedDate, dailySchedule);
-  const liveGames = liveData.games;
+  const liveGames = useMemo(() => liveData.games.filter(game =>
+    eventToSlot[game.id] || tournamentData?.events?.[game.id] || /NCAA.*(Tournament|Championship)/i.test(game.notes || '')
+  ), [liveData.games, eventToSlot, tournamentData]);
 
   // Live game feed
   const hasLiveGames = liveGames.some(g =>
@@ -489,63 +491,6 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
     prospects,
     enabled: hasLiveGames,
   });
-
-  // Fetch games for selected date
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      setLoading(true);
-      try {
-        const result = await scheduleAPI.getScheduleByDate(SPORT, selectedDate);
-        if (!cancelled) setDailySchedule(result.games || []);
-      } catch {
-        if (!cancelled) setDailySchedule([]);
-      }
-      if (!cancelled) setLoading(false);
-    };
-    load();
-    return () => { cancelled = true; };
-  }, [selectedDate]);
-
-  // Auto-refetch when scheduled games should go live
-  useEffect(() => {
-    if (!liveGames || liveGames.length === 0) return;
-    const scheduledStatuses = new Set(['STATUS_SCHEDULED', 'pre', 'STATUS_POSTPONED']);
-    const now = Date.now();
-    let soonest = Infinity;
-    let hasOverdue = false;
-
-    for (const game of liveGames) {
-      if (isGameLive(game) || isGamePast(game)) continue;
-      const status = game.status || '';
-      if (!scheduledStatuses.has(status) && status !== '') continue;
-      const startTime = game.date ? new Date(game.date).getTime() : 0;
-      if (startTime <= 0) continue;
-      if (startTime <= now) hasOverdue = true;
-      else if (startTime < soonest) soonest = startTime;
-    }
-
-    if (hasOverdue) {
-      const interval = setInterval(async () => {
-        try {
-          const result = await scheduleAPI.getScheduleByDate(SPORT, selectedDate);
-          if (result.games) setDailySchedule(result.games);
-        } catch { /* ignore */ }
-      }, 30000);
-      return () => clearInterval(interval);
-    }
-
-    if (soonest < Infinity) {
-      const delay = Math.max(0, soonest - Date.now());
-      const timer = setTimeout(async () => {
-        try {
-          const result = await scheduleAPI.getScheduleByDate(SPORT, selectedDate);
-          if (result.games) setDailySchedule(result.games);
-        } catch { /* ignore */ }
-      }, delay);
-      return () => clearTimeout(timer);
-    }
-  }, [selectedDate, liveGames]);
 
   // Track recently finished games — keep in "Live" filter for 5 min grace period
   const RECENTLY_FINISHED_MS = 5 * 60 * 1000;
@@ -1566,6 +1511,8 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
         <div className="flex justify-center py-6">
           <div className="w-5 h-5 border-2 border-fg/30 border-t-transparent rounded-full animate-spin" />
         </div>
+      ) : scheduleError ? (
+        <p role="alert">Schedule unavailable. <button onClick={retry} className="underline">Try again</button></p>
       ) : !hasGames ? (
         <div className="text-center text-fg/40 text-sm py-4">No games scheduled</div>
       ) : filtered.length === 0 ? (

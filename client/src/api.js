@@ -126,10 +126,10 @@ export const leagueAPI = {
     return res.json();
   },
 
-  setMemberPick: async (leagueId, memberId, week, teamId, reason = '', pickNumber = 1) => {
+  setMemberPick: async (leagueId, memberId, week, teamIds, reason = '') => {
     const res = await authFetch(`/leagues/${leagueId}/members/${memberId}/pick`, {
       method: 'POST',
-      body: JSON.stringify({ week, teamId, reason, pickNumber })
+      body: JSON.stringify({ week, teamIds, reason })
     });
     return res.json();
   },
@@ -180,19 +180,13 @@ export const picksAPI = {
     return res.json();
   },
 
-  // Trigger update of pick results for completed games
-  updateResults: async () => {
-    const res = await fetch(`${API_URL}/picks/update-results`, {
-      method: 'POST'
-    });
-    return res.json();
-  }
 };
 
 // NFL API
 export const nflAPI = {
   getSeason: async () => {
     const res = await fetch(`${API_URL}/nfl/season`);
+    if (!res.ok) throw new Error('Schedule unavailable');
     return res.json();
   },
 
@@ -207,6 +201,7 @@ export const nflAPI = {
     if (seasonType) params.append('seasonType', seasonType);
     const queryString = params.toString();
     const res = await fetch(`${API_URL}/nfl/schedule${week ? `/${week}` : ''}${queryString ? `?${queryString}` : ''}`);
+    if (!res.ok) throw new Error('Schedule unavailable');
     return res.json();
   },
 
@@ -246,11 +241,13 @@ export const nflAPI = {
 export const scheduleAPI = {
   getSeason: async (sport) => {
     const res = await fetch(`${API_URL}/schedule/${sport}/season`);
+    if (!res.ok) throw new Error('Schedule unavailable');
     return res.json();
   },
 
   getScheduleByDate: async (sport, date) => {
     const res = await fetch(`${API_URL}/schedule/${sport}/date/${date}`);
+    if (!res.ok) throw new Error('Schedule unavailable');
     return res.json();
   },
 
@@ -505,10 +502,6 @@ export const bracketAPI = {
   },
   getLeaderboard: async (challengeId) => {
     const res = await authFetch(`/brackets/challenges/${challengeId}/leaderboard`);
-    return res.json();
-  },
-  updateResults: async () => {
-    const res = await fetch(`${API_URL}/brackets/update-results`, { method: 'POST' });
     return res.json();
   },
   getRecap: async (tournamentId, leagueId, date) => {

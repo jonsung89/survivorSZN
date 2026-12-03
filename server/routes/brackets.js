@@ -1,11 +1,16 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../db/supabase');
+const { adminMiddleware } = require('../middleware/admin');
+const { cronAuth } = require('../middleware/cronAuth');
+const { runScoreJob } = require('../services/score-jobs');
+const { rankBrackets } = require('../services/bracket-leaderboard');
+router.use('/admin', adminMiddleware);
 const { authMiddleware } = require('../middleware/auth');
 const { getTournamentBracket, getTeamBreakdown, getMatchupPrediction, getTournamentResults, getSelectionSundayDate, getFirstGameTime, generateConciseReport, generateMatchupReport, generateAllReports, getStoredReport, getStoredMatchupReport, getProspectTournamentStats, syncTournamentFromESPN, buildTournamentDataFromDB, refreshGameFromESPN, propagateFirstFourWinners } = require('../services/ncaab-tournament');
 const { generateAndStoreRecap } = require('../services/daily-recap');
 const { getDraftProspects, enrichPlayersWithDraftRank, getProspectsFromDB, getCurrentDraftYear } = require('../services/nba-draft');
-const { SCORING_PRESETS, ROUND_BOUNDARIES, calculateBracketScore, calculatePotentialPoints, getSlotRound, getNextSlot, getRegionForSlot, getChildSlots, countPicks, DEFAULT_REGIONS } = require('../utils/bracket-slots');
+const { SCORING_PRESETS, ROUND_BOUNDARIES, calculateBracketScore, getSlotRound, getNextSlot, getRegionForSlot, getChildSlots, countPicks, DEFAULT_REGIONS } = require('../utils/bracket-slots');
 
 // Total games in the bracket (derived from round boundaries)
 const TOTAL_BRACKET_GAMES = ROUND_BOUNDARIES[ROUND_BOUNDARIES.length - 1].end;
@@ -83,7 +88,10 @@ const getUser = async (req) => {
 
 // Check if tournament has started based on first R64 game time
 const checkTournamentStarted = async (season) => {
-  const firstGameTime = await getFirstGameTime(season);
+  const stored = await db.getOne(`SELECT COALESCE(min(g.start_time), t.first_game_time) AS first_tip
+    FROM tournaments t LEFT JOIN tournament_games g ON g.tournament_id=t.id AND g.round=0
+    WHERE t.season=$1 GROUP BY t.id`, [season]);
+  const firstGameTime = stored?.first_tip || await getFirstGameTime(season);
   if (!firstGameTime) return false;
   return new Date() >= new Date(firstGameTime);
 };
@@ -610,7 +618,7 @@ router.get('/:bracketId', authMiddleware, async (req, res) => {
 
     const bracket = await db.getOne(`
       SELECT b.*, bc.scoring_system, bc.tournament_data, bc.tiebreaker_type, bc.status as challenge_status,
-             bc.season as challenge_season, bc.tournament_id, u.display_name as user_display_name
+             bc.season as challenge_season, bc.league_id, bc.tournament_id, u.display_name as user_display_name
       FROM brackets b
       JOIN bracket_challenges bc ON b.challenge_id = bc.id
       JOIN users u ON b.user_id = u.id
@@ -625,6 +633,8 @@ router.get('/:bracketId', authMiddleware, async (req, res) => {
 
     // Block viewing other users' brackets until tournament starts
     if (bracket.user_id !== user.id) {
+      const member = await db.getOne('SELECT id FROM league_members WHERE league_id=$1 AND user_id=$2', [bracket.league_id, user.id]);
+      if (!member || !bracket.is_submitted) return res.status(403).json({ error: 'Bracket unavailable' });
       const season = bracket.challenge_season || bracket.tournament_data?.season;
       if (season) {
         const started = await checkTournamentStarted(season);
@@ -1153,273 +1163,279 @@ router.get('/admin/challenges', async (req, res) => {
 // ─── Scoring & Leaderboard ───────────────────────────────────────────────────
 
 // Update results for all active bracket challenges
-router.post('/update-results', async (req, res) => {
-  try {
-    const activeChallenges = await db.getAll("SELECT * FROM bracket_challenges WHERE status IN ('open', 'locked')");
-    let totalUpdated = 0;
+async function settleBrackets(scheduled = false) {
+  const activeChallenges = await db.getAll(`SELECT * FROM bracket_challenges WHERE status IN ('open','locked')
+    AND ($1::boolean = false OR CURRENT_DATE BETWEEN make_date(season,3,1) AND make_date(season,4,30))`, [scheduled]);
+  let totalUpdated = 0;
 
-    // Group challenges by season/tournament to avoid duplicate ESPN fetches
-    const seasonMap = {};
-    for (const c of activeChallenges) {
-      if (!seasonMap[c.season]) seasonMap[c.season] = [];
-      seasonMap[c.season].push(c);
-    }
+  // Group challenges by season/tournament to avoid duplicate ESPN fetches
+  const seasonMap = {};
+  for (const c of activeChallenges) {
+    if (!seasonMap[c.season]) seasonMap[c.season] = [];
+    seasonMap[c.season].push(c);
+  }
 
-    for (const [season, challenges] of Object.entries(seasonMap)) {
-      const espnResults = await getTournamentResults(parseInt(season));
+  for (const [season, challenges] of Object.entries(seasonMap)) {
+    const espnResults = await getTournamentResults(parseInt(season));
 
-      // Sync to tournament_games if any challenge has tournament_id
-      const tournamentId = challenges.find(c => c.tournament_id)?.tournament_id;
-      if (tournamentId) {
-        // Re-sync from ESPN to update team IDs, event-to-slot mappings, and
-        // scores for later rounds as teams advance through the bracket.
-        // This is essential because later-round games (S16, E8, etc.) are
-        // initially created with placeholder team IDs when earlier rounds
-        // haven't completed yet. Without this re-sync, team IDs stay as
-        // placeholders (-1, -2) and event-to-slot mappings can be wrong.
-        try {
-          await syncTournamentFromESPN(parseInt(season));
-        } catch (err) {
-          console.error('[update-results] syncTournamentFromESPN failed:', err.message);
+    // Sync to tournament_games if any challenge has tournament_id
+    const tournamentId = challenges.find(c => c.tournament_id)?.tournament_id;
+    if (tournamentId) {
+      // Re-sync from ESPN to update team IDs, event-to-slot mappings, and
+      // scores for later rounds as teams advance through the bracket.
+      // This is essential because later-round games (S16, E8, etc.) are
+      // initially created with placeholder team IDs when earlier rounds
+      // haven't completed yet. Without this re-sync, team IDs stay as
+      // placeholders (-1, -2) and event-to-slot mappings can be wrong.
+      try {
+        await syncTournamentFromESPN(parseInt(season));
+      } catch (err) {
+        console.error('[update-results] syncTournamentFromESPN failed:', err.message);
+      }
+
+      // Build event→slot map and team mapping from tournament_games (after sync)
+      const tGames = await db.getAll('SELECT slot_number, espn_event_id, team1_espn_id, team2_espn_id FROM tournament_games WHERE tournament_id = $1 AND slot_number IS NOT NULL', [tournamentId]);
+      const eventToSlot = {};
+      const eventToGame = {};
+      const slotToEvent = {};
+      for (const g of tGames) {
+        if (g.espn_event_id) {
+          eventToSlot[g.espn_event_id] = g.slot_number;
+          eventToGame[g.espn_event_id] = g;
+          slotToEvent[g.slot_number] = g.espn_event_id;
         }
+      }
 
-        // Build event→slot map and team mapping from tournament_games (after sync)
-        const tGames = await db.getAll('SELECT slot_number, espn_event_id, team1_espn_id, team2_espn_id FROM tournament_games WHERE tournament_id = $1 AND slot_number IS NOT NULL', [tournamentId]);
-        const eventToSlot = {};
-        const eventToGame = {};
-        const slotToEvent = {};
-        for (const g of tGames) {
-          if (g.espn_event_id) {
-            eventToSlot[g.espn_event_id] = g.slot_number;
-            eventToGame[g.espn_event_id] = g;
-            slotToEvent[g.slot_number] = g.espn_event_id;
+      // Clean up stale bracket_results where the event-to-slot mapping changed
+      // (e.g., when an ESPN event was initially assigned to the wrong slot)
+      for (const challenge of challenges) {
+        await db.run(`
+          DELETE FROM bracket_results
+          WHERE challenge_id = $1
+            AND espn_event_id IS NOT NULL
+            AND slot_number IN (
+              SELECT br.slot_number FROM bracket_results br
+              JOIN tournament_games tg ON tg.tournament_id = $2 AND tg.slot_number = br.slot_number
+              WHERE br.challenge_id = $1 AND tg.espn_event_id != br.espn_event_id
+            )
+        `, [challenge.id, tournamentId]);
+      }
+
+      let hasFirstGameStarted = false;
+      for (const [eventId, result] of Object.entries(espnResults)) {
+        const slotNum = eventToSlot[eventId];
+        if (result.status !== 'pending') hasFirstGameStarted = true;
+
+        if (result.status === 'final' && result.winningTeamId && slotNum) {
+          // Map scores to correct team1/team2 using ESPN IDs
+          const gameRow = eventToGame[eventId];
+          let t1Score = result.winningScore;
+          let t2Score = result.losingScore;
+          // Also update team IDs if they're still placeholders or missing
+          let team1Id = gameRow?.team1_espn_id;
+          let team2Id = gameRow?.team2_espn_id;
+          if (gameRow && result.competitors && result.competitors.length >= 2) {
+            const c1 = result.competitors.find(c => String(c.teamId) === String(gameRow.team1_espn_id));
+            const c2 = result.competitors.find(c => String(c.teamId) === String(gameRow.team2_espn_id));
+            if (c1) t1Score = c1.score;
+            if (c2) t2Score = c2.score;
+            // If team IDs are placeholders (negative or null), populate from competitors
+            if (!team1Id || parseInt(team1Id) < 0 || !team2Id || parseInt(team2Id) < 0) {
+              team1Id = String(result.competitors[0].teamId);
+              team2Id = String(result.competitors[1].teamId);
+              t1Score = result.competitors[0].score;
+              t2Score = result.competitors[1].score;
+            }
           }
-        }
-
-        // Clean up stale bracket_results where the event-to-slot mapping changed
-        // (e.g., when an ESPN event was initially assigned to the wrong slot)
-        for (const challenge of challenges) {
           await db.run(`
-            DELETE FROM bracket_results
-            WHERE challenge_id = $1
-              AND espn_event_id IS NOT NULL
-              AND slot_number IN (
-                SELECT br.slot_number FROM bracket_results br
-                JOIN tournament_games tg ON tg.tournament_id = $2 AND tg.slot_number = br.slot_number
-                WHERE br.challenge_id = $1 AND tg.espn_event_id != br.espn_event_id
-              )
-          `, [challenge.id, tournamentId]);
+            UPDATE tournament_games SET
+              winning_team_espn_id = $1, losing_team_espn_id = $2,
+              team1_score = $3, team2_score = $4,
+              team1_espn_id = COALESCE(NULLIF($7, ''), team1_espn_id),
+              team2_espn_id = COALESCE(NULLIF($8, ''), team2_espn_id),
+              status = 'final', completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
+            WHERE tournament_id = $5 AND slot_number = $6
+          `, [result.winningTeamId, result.losingTeamId, t1Score, t2Score, tournamentId, slotNum, team1Id, team2Id]);
+          totalUpdated++;
+        } else if (result.status === 'in_progress' && slotNum) {
+          // Also update team IDs for in-progress games with placeholder teams
+          const gameRow = eventToGame[eventId];
+          let team1Id = null;
+          let team2Id = null;
+          if (gameRow && result.competitors && result.competitors.length >= 2) {
+            if (!gameRow.team1_espn_id || parseInt(gameRow.team1_espn_id) < 0 || !gameRow.team2_espn_id || parseInt(gameRow.team2_espn_id) < 0) {
+              team1Id = String(result.competitors[0].teamId);
+              team2Id = String(result.competitors[1].teamId);
+            }
+          }
+          await db.run(`
+            UPDATE tournament_games SET
+              status = 'in_progress',
+              team1_espn_id = COALESCE(NULLIF($3, ''), team1_espn_id),
+              team2_espn_id = COALESCE(NULLIF($4, ''), team2_espn_id),
+              updated_at = NOW()
+            WHERE tournament_id = $1 AND slot_number = $2 AND status != 'final'
+          `, [tournamentId, slotNum, team1Id, team2Id]);
         }
 
-        let hasFirstGameStarted = false;
+        // Also update by espn_event_id for First Four games (no slot_number)
+        if (!slotNum && (result.status === 'final' || result.status === 'in_progress')) {
+          // Look up existing team order to assign scores correctly
+          const ff = await db.getOne('SELECT team1_espn_id, team2_espn_id FROM tournament_games WHERE tournament_id = $1 AND espn_event_id = $2', [tournamentId, eventId]);
+          let ffT1Score = result.winningScore;
+          let ffT2Score = result.losingScore;
+          if (ff && result.competitors) {
+            const c1 = result.competitors.find(c => String(c.teamId) === String(ff.team1_espn_id));
+            const c2 = result.competitors.find(c => String(c.teamId) === String(ff.team2_espn_id));
+            if (c1) ffT1Score = c1.score;
+            if (c2) ffT2Score = c2.score;
+          }
+          await db.run(`
+            UPDATE tournament_games SET
+              winning_team_espn_id = CASE WHEN $1::text IS NOT NULL THEN $1 ELSE winning_team_espn_id END,
+              losing_team_espn_id = CASE WHEN $2::text IS NOT NULL THEN $2 ELSE losing_team_espn_id END,
+              team1_score = COALESCE($3::int, team1_score), team2_score = COALESCE($4::int, team2_score),
+              status = $5, completed_at = CASE WHEN $5 = 'final' THEN COALESCE(completed_at, NOW()) ELSE completed_at END,
+              updated_at = NOW()
+            WHERE tournament_id = $6 AND espn_event_id = $7
+          `, [result.winningTeamId || null, result.losingTeamId || null, ffT1Score, ffT2Score, result.status, tournamentId, eventId]);
+        }
+      }
+
+      // Propagate First Four winners into R64 slots
+      await propagateFirstFourWinners(tournamentId);
+
+      // Failsafe: detect stuck games (in_progress but game clock at 0:00 or status looks final)
+      // and auto-refetch from ESPN game summary API
+      const stuckGames = await db.getAll(
+        `SELECT id, espn_event_id, slot_number, status_detail, updated_at
+         FROM tournament_games
+         WHERE tournament_id = $1
+           AND status = 'in_progress'
+           AND espn_event_id IS NOT NULL
+           AND (
+             status_detail ILIKE '%0:00%'
+             OR status_detail ILIKE '%final%'
+             OR status_detail ILIKE '%end of%'
+             OR updated_at < NOW() - INTERVAL '10 minutes'
+           )`,
+        [tournamentId]
+      );
+      for (const stuck of stuckGames) {
+        try {
+          console.log(`[Failsafe] Auto-refetching stuck game ${stuck.id} (slot ${stuck.slot_number}, ESPN ${stuck.espn_event_id}, status_detail: "${stuck.status_detail}", last updated: ${stuck.updated_at})`);
+          await refreshGameFromESPN(tournamentId, stuck.id);
+          totalUpdated++;
+        } catch (err) {
+          console.error(`[Failsafe] Failed to refetch game ${stuck.id}:`, err.message);
+        }
+      }
+
+      // Build results map from tournament_games for scoring
+      const allGames = await db.getAll(
+        `SELECT slot_number, winning_team_espn_id as winning_team_id, losing_team_espn_id as losing_team_id,
+                CASE WHEN winning_team_espn_id IS NULL THEN NULL WHEN winning_team_espn_id = team1_espn_id THEN team1_score ELSE team2_score END as winning_score,
+                CASE WHEN winning_team_espn_id IS NULL THEN NULL WHEN winning_team_espn_id = team1_espn_id THEN team2_score ELSE team1_score END as losing_score,
+                status, completed_at
+         FROM tournament_games WHERE tournament_id = $1 AND slot_number IS NOT NULL`,
+        [tournamentId]
+      );
+      const resultsMap = {};
+      for (const g of allGames) { resultsMap[g.slot_number] = g; }
+
+      // Recalculate scores + auto-lock for all challenges in this season
+      for (const challenge of challenges) {
+        if (hasFirstGameStarted && challenge.status === 'open') {
+          await db.run("UPDATE bracket_challenges SET status = 'locked', updated_at = NOW() WHERE id = $1", [challenge.id]);
+        }
+        const scoringSystem = challenge.scoring_system || [1, 2, 4, 8, 16, 32];
+        const brackets = await db.getAll('SELECT id, picks FROM brackets WHERE challenge_id = $1 AND is_submitted = true', [challenge.id]);
+        for (const bracket of brackets) {
+          const { totalScore } = calculateBracketScore(bracket.picks || {}, resultsMap, scoringSystem);
+          await db.run('UPDATE brackets SET total_score = $1, updated_at = NOW() WHERE id = $2 AND total_score IS DISTINCT FROM $1', [totalScore, bracket.id]);
+        }
+
+        // Dual-write to bracket_results for backward compatibility
         for (const [eventId, result] of Object.entries(espnResults)) {
           const slotNum = eventToSlot[eventId];
-          if (result.status !== 'pending') hasFirstGameStarted = true;
-
-          if (result.status === 'final' && result.winningTeamId && slotNum) {
-            // Map scores to correct team1/team2 using ESPN IDs
-            const gameRow = eventToGame[eventId];
-            let t1Score = result.winningScore;
-            let t2Score = result.losingScore;
-            // Also update team IDs if they're still placeholders or missing
-            let team1Id = gameRow?.team1_espn_id;
-            let team2Id = gameRow?.team2_espn_id;
-            if (gameRow && result.competitors && result.competitors.length >= 2) {
-              const c1 = result.competitors.find(c => String(c.teamId) === String(gameRow.team1_espn_id));
-              const c2 = result.competitors.find(c => String(c.teamId) === String(gameRow.team2_espn_id));
-              if (c1) t1Score = c1.score;
-              if (c2) t2Score = c2.score;
-              // If team IDs are placeholders (negative or null), populate from competitors
-              if (!team1Id || parseInt(team1Id) < 0 || !team2Id || parseInt(team2Id) < 0) {
-                team1Id = String(result.competitors[0].teamId);
-                team2Id = String(result.competitors[1].teamId);
-                t1Score = result.competitors[0].score;
-                t2Score = result.competitors[1].score;
-              }
-            }
+          if (!slotNum) continue;
+          if (result.status === 'final' && result.winningTeamId) {
             await db.run(`
-              UPDATE tournament_games SET
-                winning_team_espn_id = $1, losing_team_espn_id = $2,
-                team1_score = $3, team2_score = $4,
-                team1_espn_id = COALESCE(NULLIF($7, ''), team1_espn_id),
-                team2_espn_id = COALESCE(NULLIF($8, ''), team2_espn_id),
-                status = 'final', completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
-              WHERE tournament_id = $5 AND slot_number = $6
-            `, [result.winningTeamId, result.losingTeamId, t1Score, t2Score, tournamentId, slotNum, team1Id, team2Id]);
-            totalUpdated++;
-          } else if (result.status === 'in_progress' && slotNum) {
-            // Also update team IDs for in-progress games with placeholder teams
-            const gameRow = eventToGame[eventId];
-            let team1Id = null;
-            let team2Id = null;
-            if (gameRow && result.competitors && result.competitors.length >= 2) {
-              if (!gameRow.team1_espn_id || parseInt(gameRow.team1_espn_id) < 0 || !gameRow.team2_espn_id || parseInt(gameRow.team2_espn_id) < 0) {
-                team1Id = String(result.competitors[0].teamId);
-                team2Id = String(result.competitors[1].teamId);
-              }
-            }
+              INSERT INTO bracket_results (challenge_id, slot_number, espn_event_id, winning_team_id, losing_team_id, winning_score, losing_score, round, status, completed_at)
+              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'final', NOW())
+              ON CONFLICT (challenge_id, slot_number) DO UPDATE SET
+                winning_team_id = EXCLUDED.winning_team_id, losing_team_id = EXCLUDED.losing_team_id,
+                winning_score = EXCLUDED.winning_score, losing_score = EXCLUDED.losing_score,
+                status = 'final', completed_at = COALESCE(bracket_results.completed_at, NOW())
+            `, [challenge.id, slotNum, eventId, result.winningTeamId, result.losingTeamId, result.winningScore, result.losingScore, getSlotRound(slotNum)]);
+          } else if (result.status === 'in_progress') {
             await db.run(`
-              UPDATE tournament_games SET
-                status = 'in_progress',
-                team1_espn_id = COALESCE(NULLIF($3, ''), team1_espn_id),
-                team2_espn_id = COALESCE(NULLIF($4, ''), team2_espn_id),
-                updated_at = NOW()
-              WHERE tournament_id = $1 AND slot_number = $2 AND status != 'final'
-            `, [tournamentId, slotNum, team1Id, team2Id]);
-          }
-
-          // Also update by espn_event_id for First Four games (no slot_number)
-          if (!slotNum && (result.status === 'final' || result.status === 'in_progress')) {
-            // Look up existing team order to assign scores correctly
-            const ff = await db.getOne('SELECT team1_espn_id, team2_espn_id FROM tournament_games WHERE tournament_id = $1 AND espn_event_id = $2', [tournamentId, eventId]);
-            let ffT1Score = result.winningScore;
-            let ffT2Score = result.losingScore;
-            if (ff && result.competitors) {
-              const c1 = result.competitors.find(c => String(c.teamId) === String(ff.team1_espn_id));
-              const c2 = result.competitors.find(c => String(c.teamId) === String(ff.team2_espn_id));
-              if (c1) ffT1Score = c1.score;
-              if (c2) ffT2Score = c2.score;
-            }
-            await db.run(`
-              UPDATE tournament_games SET
-                winning_team_espn_id = CASE WHEN $1::text IS NOT NULL THEN $1 ELSE winning_team_espn_id END,
-                losing_team_espn_id = CASE WHEN $2::text IS NOT NULL THEN $2 ELSE losing_team_espn_id END,
-                team1_score = COALESCE($3::int, team1_score), team2_score = COALESCE($4::int, team2_score),
-                status = $5, completed_at = CASE WHEN $5 = 'final' THEN COALESCE(completed_at, NOW()) ELSE completed_at END,
-                updated_at = NOW()
-              WHERE tournament_id = $6 AND espn_event_id = $7
-            `, [result.winningTeamId || null, result.losingTeamId || null, ffT1Score, ffT2Score, result.status, tournamentId, eventId]);
-          }
-        }
-
-        // Propagate First Four winners into R64 slots
-        await propagateFirstFourWinners(tournamentId);
-
-        // Failsafe: detect stuck games (in_progress but game clock at 0:00 or status looks final)
-        // and auto-refetch from ESPN game summary API
-        const stuckGames = await db.getAll(
-          `SELECT id, espn_event_id, slot_number, status_detail, updated_at
-           FROM tournament_games
-           WHERE tournament_id = $1
-             AND status = 'in_progress'
-             AND espn_event_id IS NOT NULL
-             AND (
-               status_detail ILIKE '%0:00%'
-               OR status_detail ILIKE '%final%'
-               OR status_detail ILIKE '%end of%'
-               OR updated_at < NOW() - INTERVAL '10 minutes'
-             )`,
-          [tournamentId]
-        );
-        for (const stuck of stuckGames) {
-          try {
-            console.log(`[Failsafe] Auto-refetching stuck game ${stuck.id} (slot ${stuck.slot_number}, ESPN ${stuck.espn_event_id}, status_detail: "${stuck.status_detail}", last updated: ${stuck.updated_at})`);
-            await refreshGameFromESPN(tournamentId, stuck.id);
-            totalUpdated++;
-          } catch (err) {
-            console.error(`[Failsafe] Failed to refetch game ${stuck.id}:`, err.message);
-          }
-        }
-
-        // Build results map from tournament_games for scoring
-        const allGames = await db.getAll(
-          `SELECT slot_number, winning_team_espn_id as winning_team_id, losing_team_espn_id as losing_team_id,
-                  CASE WHEN winning_team_espn_id IS NULL THEN NULL WHEN winning_team_espn_id = team1_espn_id THEN team1_score ELSE team2_score END as winning_score,
-                  CASE WHEN winning_team_espn_id IS NULL THEN NULL WHEN winning_team_espn_id = team1_espn_id THEN team2_score ELSE team1_score END as losing_score,
-                  status, completed_at
-           FROM tournament_games WHERE tournament_id = $1 AND slot_number IS NOT NULL`,
-          [tournamentId]
-        );
-        const resultsMap = {};
-        for (const g of allGames) { resultsMap[g.slot_number] = g; }
-
-        // Recalculate scores + auto-lock for all challenges in this season
-        for (const challenge of challenges) {
-          if (hasFirstGameStarted && challenge.status === 'open') {
-            await db.run("UPDATE bracket_challenges SET status = 'locked', updated_at = NOW() WHERE id = $1", [challenge.id]);
-          }
-          const scoringSystem = challenge.scoring_system || [1, 2, 4, 8, 16, 32];
-          const brackets = await db.getAll('SELECT id, picks FROM brackets WHERE challenge_id = $1 AND is_submitted = true', [challenge.id]);
-          for (const bracket of brackets) {
-            const { totalScore } = calculateBracketScore(bracket.picks || {}, resultsMap, scoringSystem);
-            await db.run('UPDATE brackets SET total_score = $1, updated_at = NOW() WHERE id = $2', [totalScore, bracket.id]);
-          }
-
-          // Dual-write to bracket_results for backward compatibility
-          for (const [eventId, result] of Object.entries(espnResults)) {
-            const slotNum = eventToSlot[eventId];
-            if (!slotNum) continue;
-            if (result.status === 'final' && result.winningTeamId) {
-              await db.run(`
-                INSERT INTO bracket_results (challenge_id, slot_number, espn_event_id, winning_team_id, losing_team_id, winning_score, losing_score, round, status, completed_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'final', NOW())
-                ON CONFLICT (challenge_id, slot_number) DO UPDATE SET
-                  winning_team_id = EXCLUDED.winning_team_id, losing_team_id = EXCLUDED.losing_team_id,
-                  winning_score = EXCLUDED.winning_score, losing_score = EXCLUDED.losing_score,
-                  status = 'final', completed_at = COALESCE(bracket_results.completed_at, NOW())
-              `, [challenge.id, slotNum, eventId, result.winningTeamId, result.losingTeamId, result.winningScore, result.losingScore, getSlotRound(slotNum)]);
-            } else if (result.status === 'in_progress') {
-              await db.run(`
-                INSERT INTO bracket_results (challenge_id, slot_number, espn_event_id, round, status)
-                VALUES ($1, $2, $3, $4, 'in_progress')
-                ON CONFLICT (challenge_id, slot_number) DO UPDATE SET status = 'in_progress'
-              `, [challenge.id, slotNum, eventId, getSlotRound(slotNum)]);
-            }
-          }
-        }
-      } else {
-        // Legacy path: no tournament_id, use old per-challenge logic
-        for (const challenge of challenges) {
-          const tournamentData = challenge.tournament_data || {};
-          const slots = tournamentData.slots || {};
-          const eventToSlot = {};
-          for (const [slotNum, slotData] of Object.entries(slots)) {
-            if (slotData.espnEventId) eventToSlot[slotData.espnEventId] = parseInt(slotNum);
-          }
-          const existingResults = await db.getAll('SELECT * FROM bracket_results WHERE challenge_id = $1', [challenge.id]);
-          for (const er of existingResults) {
-            if (er.espn_event_id) eventToSlot[er.espn_event_id] = er.slot_number;
-          }
-          let hasFirstGameStarted = false;
-          for (const [eventId, result] of Object.entries(espnResults)) {
-            const slotNum = eventToSlot[eventId];
-            if (!slotNum) continue;
-            if (result.status !== 'pending') hasFirstGameStarted = true;
-            if (result.status === 'final' && result.winningTeamId) {
-              await db.run(`
-                INSERT INTO bracket_results (challenge_id, slot_number, espn_event_id, winning_team_id, losing_team_id, winning_score, losing_score, round, status, completed_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'final', NOW())
-                ON CONFLICT (challenge_id, slot_number) DO UPDATE SET
-                  winning_team_id = EXCLUDED.winning_team_id, losing_team_id = EXCLUDED.losing_team_id,
-                  winning_score = EXCLUDED.winning_score, losing_score = EXCLUDED.losing_score,
-                  status = 'final', completed_at = COALESCE(bracket_results.completed_at, NOW())
-              `, [challenge.id, slotNum, eventId, result.winningTeamId, result.losingTeamId, result.winningScore, result.losingScore, getSlotRound(slotNum)]);
-              totalUpdated++;
-            } else if (result.status === 'in_progress') {
-              await db.run(`
-                INSERT INTO bracket_results (challenge_id, slot_number, espn_event_id, round, status)
-                VALUES ($1, $2, $3, $4, 'in_progress')
-                ON CONFLICT (challenge_id, slot_number) DO UPDATE SET status = 'in_progress'
-              `, [challenge.id, slotNum, eventId, getSlotRound(slotNum)]);
-            }
-          }
-          if (hasFirstGameStarted && challenge.status === 'open') {
-            await db.run("UPDATE bracket_challenges SET status = 'locked', updated_at = NOW() WHERE id = $1", [challenge.id]);
-          }
-          const allResults = await db.getAll('SELECT * FROM bracket_results WHERE challenge_id = $1', [challenge.id]);
-          const resultsMap = {};
-          for (const r of allResults) { resultsMap[r.slot_number] = r; }
-          const scoringSystem = challenge.scoring_system || [1, 2, 4, 8, 16, 32];
-          const brackets = await db.getAll('SELECT id, picks FROM brackets WHERE challenge_id = $1 AND is_submitted = true', [challenge.id]);
-          for (const bracket of brackets) {
-            const { totalScore } = calculateBracketScore(bracket.picks || {}, resultsMap, scoringSystem);
-            await db.run('UPDATE brackets SET total_score = $1, updated_at = NOW() WHERE id = $2', [totalScore, bracket.id]);
+              INSERT INTO bracket_results (challenge_id, slot_number, espn_event_id, round, status)
+              VALUES ($1, $2, $3, $4, 'in_progress')
+              ON CONFLICT (challenge_id, slot_number) DO UPDATE SET status = 'in_progress'
+            `, [challenge.id, slotNum, eventId, getSlotRound(slotNum)]);
           }
         }
       }
+    } else {
+      // Legacy path: no tournament_id, use old per-challenge logic
+      for (const challenge of challenges) {
+        const tournamentData = challenge.tournament_data || {};
+        const slots = tournamentData.slots || {};
+        const eventToSlot = {};
+        for (const [slotNum, slotData] of Object.entries(slots)) {
+          if (slotData.espnEventId) eventToSlot[slotData.espnEventId] = parseInt(slotNum);
+        }
+        const existingResults = await db.getAll('SELECT * FROM bracket_results WHERE challenge_id = $1', [challenge.id]);
+        for (const er of existingResults) {
+          if (er.espn_event_id) eventToSlot[er.espn_event_id] = er.slot_number;
+        }
+        let hasFirstGameStarted = false;
+        for (const [eventId, result] of Object.entries(espnResults)) {
+          const slotNum = eventToSlot[eventId];
+          if (!slotNum) continue;
+          if (result.status !== 'pending') hasFirstGameStarted = true;
+          if (result.status === 'final' && result.winningTeamId) {
+            await db.run(`
+              INSERT INTO bracket_results (challenge_id, slot_number, espn_event_id, winning_team_id, losing_team_id, winning_score, losing_score, round, status, completed_at)
+              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'final', NOW())
+              ON CONFLICT (challenge_id, slot_number) DO UPDATE SET
+                winning_team_id = EXCLUDED.winning_team_id, losing_team_id = EXCLUDED.losing_team_id,
+                winning_score = EXCLUDED.winning_score, losing_score = EXCLUDED.losing_score,
+                status = 'final', completed_at = COALESCE(bracket_results.completed_at, NOW())
+            `, [challenge.id, slotNum, eventId, result.winningTeamId, result.losingTeamId, result.winningScore, result.losingScore, getSlotRound(slotNum)]);
+            totalUpdated++;
+          } else if (result.status === 'in_progress') {
+            await db.run(`
+              INSERT INTO bracket_results (challenge_id, slot_number, espn_event_id, round, status)
+              VALUES ($1, $2, $3, $4, 'in_progress')
+              ON CONFLICT (challenge_id, slot_number) DO UPDATE SET status = 'in_progress'
+            `, [challenge.id, slotNum, eventId, getSlotRound(slotNum)]);
+          }
+        }
+        if (hasFirstGameStarted && challenge.status === 'open') {
+          await db.run("UPDATE bracket_challenges SET status = 'locked', updated_at = NOW() WHERE id = $1", [challenge.id]);
+        }
+        const allResults = await db.getAll('SELECT * FROM bracket_results WHERE challenge_id = $1', [challenge.id]);
+        const resultsMap = {};
+        for (const r of allResults) { resultsMap[r.slot_number] = r; }
+        const scoringSystem = challenge.scoring_system || [1, 2, 4, 8, 16, 32];
+        const brackets = await db.getAll('SELECT id, picks FROM brackets WHERE challenge_id = $1 AND is_submitted = true', [challenge.id]);
+        for (const bracket of brackets) {
+          const { totalScore } = calculateBracketScore(bracket.picks || {}, resultsMap, scoringSystem);
+          await db.run('UPDATE brackets SET total_score = $1, updated_at = NOW() WHERE id = $2 AND total_score IS DISTINCT FROM $1', [totalScore, bracket.id]);
+        }
+      }
     }
+  }
 
-    res.json({ success: true, updated: totalUpdated });
+  return { updated: totalUpdated };
+}
+
+router.post('/update-results', cronAuth, async (req, res) => {
+  try {
+    const result = await runScoreJob('brackets', settleBrackets);
+    res.json({ success: true, ...result });
   } catch (error) {
     console.error('Error updating bracket results:', error);
     res.status(500).json({ error: 'Failed to update results' });
@@ -1435,142 +1451,17 @@ router.get('/challenges/:challengeId/leaderboard', authMiddleware, async (req, r
     const challenge = await db.getOne('SELECT * FROM bracket_challenges WHERE id = $1', [req.params.challengeId]);
     if (!challenge) return res.status(404).json({ error: 'Challenge not found' });
 
-    const brackets = await db.getAll(`
-      SELECT b.id, b.user_id, b.bracket_number, b.name, b.picks, b.tiebreaker_value, b.total_score, b.is_submitted, b.submitted_at,
-             u.display_name
-      FROM brackets b
-      JOIN users u ON b.user_id = u.id
-      WHERE b.challenge_id = $1 AND b.is_submitted = true
-      ORDER BY b.total_score DESC, b.tiebreaker_value ASC
-    `, [challenge.id]);
-
-    // Build results from tournament_games if available, fall back to bracket_results
-    const resultsMap = {};
-    const eliminatedTeamIds = [];
-    if (challenge.tournament_id) {
-      const games = await db.getAll(
-        `SELECT slot_number, espn_event_id, winning_team_espn_id as winning_team_id, losing_team_espn_id as losing_team_id,
-                CASE WHEN winning_team_espn_id IS NULL THEN NULL WHEN winning_team_espn_id = team1_espn_id THEN team1_score ELSE team2_score END as winning_score,
-                CASE WHEN winning_team_espn_id IS NULL THEN NULL WHEN winning_team_espn_id = team1_espn_id THEN team2_score ELSE team1_score END as losing_score,
-                round, status, completed_at
-         FROM tournament_games WHERE tournament_id = $1 AND slot_number IS NOT NULL`,
-        [challenge.tournament_id]
-      );
-      for (const g of games) {
-        resultsMap[g.slot_number] = g;
-        if (g.status === 'final' && g.losing_team_id) eliminatedTeamIds.push(String(g.losing_team_id));
-      }
-    } else {
-      const results = await db.getAll('SELECT * FROM bracket_results WHERE challenge_id = $1', [challenge.id]);
-      for (const r of results) {
-        resultsMap[r.slot_number] = r;
-        if (r.status === 'final' && r.losing_team_id) eliminatedTeamIds.push(String(r.losing_team_id));
+    const membership = await db.getOne('SELECT id FROM league_members WHERE league_id=$1 AND user_id=$2', [challenge.league_id, user.id]);
+    if (!membership) return res.status(403).json({ error: 'League membership required' });
+    const board = await rankBrackets(challenge, user.id);
+    const tournamentStarted = Object.values(board.results).some(game => ['in_progress', 'final'].includes(game.status)) ||
+      await checkTournamentStarted(challenge.season);
+    if (!tournamentStarted) {
+      for (const entry of board.leaderboard) {
+        if (!entry.isCurrentUser) Object.assign(entry, { picks: {}, finalFourPicks: {}, championTeamId: null, tiebreakerScores: null, tiebreakerValue: null });
       }
     }
-
-    const scoringSystem = challenge.scoring_system || [1, 2, 4, 8, 16, 32];
-
-    const leaderboard = brackets.map((b, idx) => {
-      const { roundScores, correctPicks, totalDecided } = calculateBracketScore(b.picks || {}, resultsMap, scoringSystem);
-      const potentialPoints = calculatePotentialPoints(b.picks || {}, resultsMap, scoringSystem);
-
-      // Extract Final Four + Championship picks (slots 57-63) for preview
-      const picks = b.picks || {};
-      const finalFourPicks = {};
-      for (let s = 57; s <= 63; s++) {
-        if (picks[s] || picks[String(s)]) finalFourPicks[s] = picks[s] || picks[String(s)];
-      }
-
-      return {
-        rank: idx + 1,
-        bracketId: b.id,
-        userId: b.user_id,
-        displayName: b.display_name,
-        bracketName: b.name,
-        bracketNumber: b.bracket_number,
-        totalScore: b.total_score,
-        roundScores,
-        correctPicks,
-        totalDecided,
-        potentialPoints,
-        tiebreakerValue: b.tiebreaker_value,
-        tiebreakerScores: b.tiebreaker_scores || null,
-        championTeamId: picks[63] || picks['63'] || null,
-        finalFourPicks,
-        picks,
-        isCurrentUser: b.user_id === user.id,
-      };
-    });
-
-    // Determine the current round (highest round with any decided games)
-    let currentRound = 0;
-    for (const r of Object.values(resultsMap)) {
-      if (r.status === 'final') {
-        const rb = ROUND_BOUNDARIES.find(rb => r.slot_number >= rb.start && r.slot_number <= rb.end);
-        if (rb) {
-          const roundIdx = ROUND_BOUNDARIES.indexOf(rb);
-          if (roundIdx > currentRound) currentRound = roundIdx;
-        }
-      }
-    }
-
-    // Calculate actual championship total for tiebreaker comparison
-    const champResult = resultsMap[63];
-    let actualChampTotal = null;
-    if (champResult && champResult.status === 'final' && champResult.winning_score != null && champResult.losing_score != null) {
-      actualChampTotal = parseInt(champResult.winning_score) + parseInt(champResult.losing_score);
-      // Add tiebreaker diff to each entry
-      for (const entry of leaderboard) {
-        if (entry.tiebreakerValue != null) {
-          entry.tiebreakerDiff = Math.abs(entry.tiebreakerValue - actualChampTotal);
-        }
-      }
-    }
-
-    // Sort: total points → potential points → correct picks → current round points → tiebreaker
-    leaderboard.sort((a, b) => {
-      if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
-      if (b.potentialPoints !== a.potentialPoints) return b.potentialPoints - a.potentialPoints;
-      if (b.correctPicks !== a.correctPicks) return b.correctPicks - a.correctPicks;
-      const aRoundPts = a.roundScores?.[currentRound] || 0;
-      const bRoundPts = b.roundScores?.[currentRound] || 0;
-      if (bRoundPts !== aRoundPts) return bRoundPts - aRoundPts;
-      // Final tiebreaker: closer to actual championship total score
-      if (challenge.tiebreaker_type === 'total_score') {
-        const champResult = resultsMap[63];
-        if (champResult && champResult.status === 'final' && champResult.winning_score != null && champResult.losing_score != null) {
-          const actualTotal = parseInt(champResult.winning_score) + parseInt(champResult.losing_score);
-          const aDiff = Math.abs((a.tiebreakerValue || 0) - actualTotal);
-          const bDiff = Math.abs((b.tiebreakerValue || 0) - actualTotal);
-          return aDiff - bDiff; // Lower difference (closer prediction) wins
-        }
-        // Championship not final yet — don't use tiebreaker
-      }
-      return 0;
-    });
-    // Competition ranking: tied entries get the same rank, next rank skips (1, 2, 2, 4)
-    leaderboard.forEach((entry, idx) => {
-      if (idx === 0) {
-        entry.rank = 1;
-      } else {
-        const prev = leaderboard[idx - 1];
-        const isTied = entry.totalScore === prev.totalScore &&
-          entry.potentialPoints === prev.potentialPoints &&
-          entry.correctPicks === prev.correctPicks &&
-          (entry.roundScores?.[currentRound] || 0) === (prev.roundScores?.[currentRound] || 0) &&
-          (entry.tiebreakerDiff ?? 999) === (prev.tiebreakerDiff ?? 999);
-        if (isTied) {
-          entry.rank = prev.rank; // Same rank for ties
-        } else {
-          entry.rank = idx + 1; // Skip ranks (competition ranking: 1, 2, 2, 4)
-        }
-      }
-    });
-
-    // Check if tournament has started (to control bracket visibility)
-    const tournamentStarted = await checkTournamentStarted(challenge.season);
-
-    res.json({ leaderboard, results: resultsMap, scoringSystem, entryFee: parseFloat(challenge.entry_fee) || 0, tournamentStarted, eliminatedTeamIds, actualChampTotal });
+    res.json({ ...board, entryFee: Number(challenge.entry_fee) || 0, tournamentStarted });
   } catch (error) {
     console.error('Error fetching leaderboard:', error);
     res.status(500).json({ error: 'Failed to fetch leaderboard' });
@@ -1679,3 +1570,4 @@ router.post('/tournaments/:tournamentId/generate-recap', authMiddleware, async (
 });
 
 module.exports = router;
+module.exports.settleBrackets = settleBrackets;

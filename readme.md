@@ -413,7 +413,7 @@ Authorization: Bearer <firebase_id_token>
 | `GET/PUT/DELETE /api/notifications/*` | Notifications (authenticated) |
 | `GET/POST /api/admin/*`   | Admin panel (requires `is_admin`) |
 
-**Cron-style endpoints** (no auth; should be secured with a secret in production):
+**Scoring endpoints** require the configured `CRON_SECRET` in production.
 
 - `POST /api/picks/update-results` — Resolve pending picks from finished games.
 - `POST /api/brackets/update-results` — Update bracket challenge results from tournament data.
@@ -424,25 +424,13 @@ Authorization: Bearer <firebase_id_token>
 
 ## Cron jobs
 
-For production, run these on a schedule (e.g. hourly during season). **Recommendation:** protect them with a shared secret (e.g. header or query param) so only your scheduler can call them.
+The running API checks survivor scoring every minute and bracket scoring during the tournament window. PostgreSQL coordinates these jobs across server instances. An external scheduler can also call either scoring endpoint with the `x-cron-secret` header.
 
-**Pick results** (survivor pools):
+Survivor settlement records each final pick and its strike change together. Reaching the league strike limit eliminates the member. Missing slots count after the week closes, starting with the installation of migration 002. The Super Bowl closes when its result is final.
 
-```bash
-# Example: every hour
-0 * * * * curl -s -X POST "https://YOUR_API_URL/api/picks/update-results"
-```
+### Local regression tests
 
-- Finds pending picks whose games are final.
-- Sets `result` to `win` or `loss`, updates strikes, eliminates players who exceed max strikes.
-
-**Bracket results** (NCAAB):
-
-```bash
-0 * * * * curl -s -X POST "https://YOUR_API_URL/api/brackets/update-results"
-```
-
-- Updates bracket challenge results from tournament data and recomputes scores.
+Run `npm test` from `server` for the schedule tests. The scoring tests also need a local PostgreSQL socket, a dedicated database named `survivor_test_*`, and permission to create a schema in it. Set `SURVIVOR_TEST_SOCKET` and `SURVIVOR_TEST_DATABASE` to select it. Set `SURVIVOR_TEST_PORT` and `SURVIVOR_TEST_USER` if the port or role differs from the defaults. Each run creates and removes its own test schema.
 
 ---
 

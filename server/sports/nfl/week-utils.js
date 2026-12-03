@@ -26,6 +26,7 @@ function getWeekLabel(week) {
  */
 function validateWeek(week, league) {
   const startWeek = league?.start_week || league?.startWeek || 1;
+  if (!Number.isInteger(week)) return { valid: false, error: 'Invalid week' };
   if (week < startWeek) {
     return { valid: false, error: `Picks start from week ${startWeek}` };
   }

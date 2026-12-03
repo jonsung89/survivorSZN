@@ -297,66 +297,22 @@ router.get('/pending-picks', authMiddleware, async (req, res) => {
     if (!user) return res.status(404).json({ error: 'User not found' });
 
     // Get all active league memberships (need sport_id to determine current week per sport)
-    const memberships = await db.getAll(`
-      SELECT lm.*, l.name as league_name, l.start_week, l.season, l.sport_id
-      FROM league_members lm
-      JOIN leagues l ON lm.league_id = l.id
-      WHERE lm.user_id = $1 AND lm.status = 'active' AND l.status = 'active'
-    `, [user.id]);
-
-    // Cache current week and season-over status per sport
-    const currentWeekBySport = {};
-    const seasonOverBySport = {};
-
-    const pendingPicks = [];
-
-    for (const membership of memberships) {
-      const sportId = membership.sport_id || 'nfl';
-
-      // Get current week for this sport (cached)
-      if (!currentWeekBySport[sportId]) {
-        const provider = getProvider(sportId);
-        const seasonData = await provider.getCurrentSeason();
-        currentWeekBySport[sportId] = provider.espnToAppWeek
-          ? provider.espnToAppWeek(seasonData.week, seasonData.seasonType)
-          : seasonData.week;
-        seasonOverBySport[sportId] = await provider.isSeasonOver(seasonData.season);
-      }
-      const internalWeek = currentWeekBySport[sportId];
-
-      // Skip if season is over for this sport
-      if (seasonOverBySport[sportId]) continue;
-
-      // Skip if week is before league start
-      if (internalWeek < membership.start_week) continue;
-
-      // Check if pick exists for current week
-      const pick = await db.getOne(`
-        SELECT * FROM picks
-        WHERE league_id = $1 AND user_id = $2 AND week = $3
-      `, [membership.league_id, user.id, internalWeek]);
-
-      if (!pick) {
-        pendingPicks.push({
-          leagueId: membership.league_id,
-          leagueName: membership.league_name,
-          week: internalWeek,
-          startWeek: membership.start_week
-        });
-      }
+    const provider = getProvider('nfl');
+    const season = await provider.getCurrentSeason();
+    const week = provider.espnToAppWeek(season.week, season.seasonType);
+    if (season.seasonType === 1 || season.displayName === 'Offseason' || await provider.isSeasonOver(season.season)) {
+      return res.json({ currentWeek: week, pendingPicks: [] });
     }
-
-    // Use NFL as default for backward compat
-    const defaultProvider = getProvider('nfl');
-    const defaultSeason = await defaultProvider.getCurrentSeason();
-    const defaultWeek = defaultProvider.espnToAppWeek
-      ? defaultProvider.espnToAppWeek(defaultSeason.week, defaultSeason.seasonType)
-      : defaultSeason.week;
-
-    res.json({
-      currentWeek: currentWeekBySport['nfl'] || defaultWeek,
-      pendingPicks
-    });
+    const memberships = await db.getAll(`
+      SELECT l.id,l.name,l.start_week FROM league_members lm
+      JOIN leagues l ON l.id=lm.league_id
+      LEFT JOIN picks p ON p.league_id=l.id AND p.user_id=lm.user_id AND p.week=$2
+      WHERE lm.user_id=$1 AND lm.status='active' AND l.status='active' AND l.sport_id='nfl'
+        AND l.season=$3 AND l.start_week <= $2
+      GROUP BY l.id HAVING count(DISTINCT p.pick_number) < CASE WHEN $2=ANY(l.double_pick_weeks) THEN 2 ELSE 1 END
+    `, [user.id,week,season.season]);
+    res.json({ currentWeek: week, pendingPicks: memberships.map(l =>
+      ({ leagueId: l.id, leagueName: l.name, week, startWeek: l.start_week })) });
   } catch (error) {
     console.error('Get pending picks error:', error);
     res.status(500).json({ error: 'Failed to get pending picks' });

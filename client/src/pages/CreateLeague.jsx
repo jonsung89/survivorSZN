@@ -18,6 +18,7 @@ import { getAllSports, getSportModule } from '../sports';
 import { useTheme } from '../context/ThemeContext';
 import BrandLogo from '../components/BrandLogo';
 import BracketSetup from '../components/bracket/BracketSetup';
+import { tournamentSeason } from '../sports/ncaab/season';
 import nflSport from '../sports/nfl';
 
 export default function CreateLeague() {
@@ -231,8 +232,9 @@ export default function CreateLeague() {
               className="input-field"
             >
               <option value="">Current Season</option>
-              <option value="2025">2025 (Last Year)</option>
-              <option value="2024">2024</option>
+              {[tournamentSeason() - 1, tournamentSeason() - 2].map(year =>
+                <option key={year} value={year}>{year}</option>
+              )}
             </select>
           </div>
         )}
@@ -247,7 +249,7 @@ export default function CreateLeague() {
             name="name"
             value={formData.name}
             onChange={handleChange}
-            placeholder={isBracketMode ? "e.g., Office Bracket Challenge 2026" : "e.g., Office Survivor Pool 2024"}
+            placeholder={isBracketMode ? "e.g., Office Bracket Challenge" : "e.g., Office Survivor Pool"}
             className="input-field"
             maxLength={30}
           />

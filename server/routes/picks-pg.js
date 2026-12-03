@@ -1,8 +1,9 @@
 const express = require('express');
 const router = express.Router();
-const { v4: uuidv4 } = require('uuid');
+const { savePick, settleSurvivor, locked, PickError } = require('../services/survivor');
 const { db } = require('../db/supabase');
 const { authMiddleware } = require('../middleware/auth');
+const { runScoreJob } = require('../services/score-jobs');
 const { cronAuth } = require('../middleware/cronAuth');
 const { getProvider } = require('../sports');
 
@@ -18,159 +19,11 @@ router.post('/', authMiddleware, async (req, res) => {
     if (!user) return res.status(404).json({ error: 'User not found' });
 
     const { leagueId, week, teamId, pickNumber = 1 } = req.body;
-
-    if (!leagueId || !week || !teamId) {
-      return res.status(400).json({ error: 'League ID, week, and team ID are required' });
-    }
-
-    if (pickNumber !== 1 && pickNumber !== 2) {
-      return res.status(400).json({ error: 'Pick number must be 1 or 2' });
-    }
-
-    // Check league membership
-    const membership = await db.getOne(`
-      SELECT * FROM league_members WHERE league_id = $1 AND user_id = $2
-    `, [leagueId, user.id]);
-
-    if (!membership) {
-      return res.status(403).json({ error: 'You are not a member of this league' });
-    }
-
-    if (membership.status === 'eliminated') {
-      return res.status(403).json({ error: 'You have been eliminated from this league' });
-    }
-
-    // Get league settings and sport provider
-    const league = await db.getOne('SELECT * FROM leagues WHERE id = $1', [leagueId]);
-    const provider = getProvider(league.sport_id || 'nfl');
-
-    // Validate team exists
-    const team = provider.getTeam(teamId);
-    if (!team) {
-      return res.status(400).json({ error: 'Invalid team' });
-    }
-
-    // Validate week/period
-    const periodValidation = provider.validatePeriod(week, league);
-    if (!periodValidation.valid) {
-      return res.status(400).json({ error: periodValidation.error });
-    }
-
-    // Check if this is a double pick week
-    const doublePickWeeks = league.double_pick_weeks || [];
-    const isDoublePick = doublePickWeeks.includes(week);
-
-    // Validate pick number
-    if (pickNumber === 2 && !isDoublePick) {
-      return res.status(400).json({ error: 'This week only requires one pick' });
-    }
-
-    // Get week schedule (handle playoff weeks)
-    const { espnWeek, seasonType } = provider.getProviderPeriodParams(week);
-    const games = await provider.getSchedule(league.season, espnWeek, seasonType);
-
-    // Check if team is playing this week
-    const teamGame = games.find(g =>
-      g.homeTeam?.id === teamId || g.awayTeam?.id === teamId
-    );
-
-    if (!teamGame) {
-      return res.status(400).json({ error: 'This team is on bye this week' });
-    }
-
-    // Check if game has started - use status and date
-    const gameStatus = teamGame.status || 'STATUS_SCHEDULED';
-    const gameStarted = gameStatus !== 'STATUS_SCHEDULED' || provider.hasGameStarted(teamGame.date);
-    if (gameStarted) {
-      return res.status(400).json({ error: 'Cannot pick a team whose game has already started' });
-    }
-
-    // Check if team was already used (in any week, any pick number)
-    const previousPick = await db.getOne(`
-      SELECT * FROM picks 
-      WHERE league_id = $1 AND user_id = $2 AND team_id = $3 AND week != $4
-    `, [leagueId, user.id, teamId, week]);
-
-    if (previousPick) {
-      return res.status(400).json({ 
-        error: `You already used ${team.name} in Week ${previousPick.week}` 
-      });
-    }
-
-    // Check if this team is already used as the OTHER pick this same week
-    const otherPickNumber = pickNumber === 1 ? 2 : 1;
-    const otherPick = await db.getOne(`
-      SELECT * FROM picks 
-      WHERE league_id = $1 AND user_id = $2 AND week = $3 AND pick_number = $4
-    `, [leagueId, user.id, week, otherPickNumber]);
-
-    if (otherPick && otherPick.team_id === teamId) {
-      return res.status(400).json({ error: 'You cannot pick the same team twice in one week' });
-    }
-
-    // Check if already made this specific pick (update if so)
-    const existingPick = await db.getOne(`
-      SELECT * FROM picks WHERE league_id = $1 AND user_id = $2 AND week = $3 AND pick_number = $4
-    `, [leagueId, user.id, week, pickNumber]);
-
-    if (existingPick) {
-      // Can only update if game hasn't started
-      const existingGame = games.find(g => 
-        g.homeTeam?.id === existingPick.team_id || g.awayTeam?.id === existingPick.team_id
-      );
-
-      if (existingGame && provider.hasGameStarted(existingGame.date)) {
-        return res.status(400).json({ error: 'Cannot change pick after game has started' });
-      }
-
-      // Update pick
-      await db.run(`
-        UPDATE picks SET team_id = $1, game_id = $2, updated_at = NOW()
-        WHERE id = $3
-      `, [teamId, teamGame.id, existingPick.id]);
-
-      return res.json({
-        success: true,
-        message: 'Pick updated successfully',
-        pick: {
-          id: existingPick.id,
-          week,
-          teamId,
-          teamName: team.name,
-          pickNumber,
-          game: {
-            id: teamGame.id,
-            date: teamGame.date,
-            opponent: teamGame.homeTeam.id === teamId ? teamGame.awayTeam : teamGame.homeTeam
-          }
-        }
-      });
-    }
-
-    // Create new pick
-    const pickId = uuidv4();
-    await db.run(`
-      INSERT INTO picks (id, league_id, user_id, week, team_id, game_id, pick_number)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-    `, [pickId, leagueId, user.id, week, teamId, teamGame.id, pickNumber]);
-
-    res.json({
-      success: true,
-      message: 'Pick submitted successfully',
-      pick: {
-        id: pickId,
-        week,
-        teamId,
-        teamName: team.name,
-        pickNumber,
-        game: {
-          id: teamGame.id,
-          date: teamGame.date,
-          opponent: teamGame.homeTeam.id === teamId ? teamGame.awayTeam : teamGame.homeTeam
-        }
-      }
-    });
+    if (!leagueId || !teamId) return res.status(400).json({ error: 'League and team are required' });
+    const pick = await savePick({ leagueId, userId: user.id, week: Number(week), teamId: String(teamId), pickNumber });
+    res.json({ success: true, message: 'Pick saved successfully', pick });
   } catch (error) {
+    if (error instanceof PickError) return res.status(error.status).json({ error: error.message });
     console.error('Make pick error:', error);
     res.status(500).json({ error: 'Failed to submit pick' });
   }
@@ -207,7 +60,8 @@ router.get('/league/:leagueId', authMiddleware, async (req, res) => {
 
     // Get current week using league's sport provider
     const leagueProvider = getProvider(league.sport_id || 'nfl');
-    const { week: currentWeek } = await leagueProvider.getCurrentSeason();
+    const season = await leagueProvider.getCurrentSeason();
+    const currentWeek = league.season < season.season ? leagueProvider.getMaxPeriod() : leagueProvider.espnToAppWeek(season.week, season.seasonType);
 
     res.json({
       success: true,
@@ -220,6 +74,7 @@ router.get('/league/:leagueId', authMiddleware, async (req, res) => {
         id: p.id,
         week: p.week,
         teamId: p.team_id,
+        gameId: p.game_id,
         team: leagueProvider.getTeam(p.team_id),
         result: p.result,
         pickNumber: p.pick_number || 1,
@@ -277,13 +132,11 @@ router.get('/available/:leagueId/:week', authMiddleware, async (req, res) => {
     const availProvider = getProvider(league.sport_id || 'nfl');
     const { espnWeek, seasonType } = availProvider.getProviderPeriodParams(weekNum);
     const games = await availProvider.getSchedule(league.season, espnWeek, seasonType);
-    const now = new Date();
 
     // Build available teams list
     const teamsPlaying = new Map();
 
     console.log('Building available teams for week', weekNum, '- found', games.length, 'games');
-    console.log('Current time (now):', now.toISOString());
     
     for (const game of games) {
       // Skip TBD games (playoff matchups not yet determined)
@@ -306,28 +159,7 @@ router.get('/available/:leagueId/:week', authMiddleware, async (req, res) => {
         continue;
       }
       
-      // Parse game date - handle various formats
-      let gameStart;
-      if (game.date) {
-        gameStart = new Date(game.date);
-        // Check for invalid date
-        if (isNaN(gameStart.getTime())) {
-          console.warn(`Invalid game date: ${game.date}, defaulting to unlocked`);
-          gameStart = new Date(Date.now() + 86400000); // Default to tomorrow (not locked)
-        }
-      } else {
-        console.warn(`No game date for game ${game.id}, defaulting to unlocked`);
-        gameStart = new Date(Date.now() + 86400000); // Default to tomorrow (not locked)
-      }
-      
-      // Game is locked if it has started (not STATUS_SCHEDULED) OR if game time has passed
-      // Use status as primary indicator, date as fallback
-      const gameStatus = game.status || 'STATUS_SCHEDULED';
-      const isGameStarted = gameStatus !== 'STATUS_SCHEDULED';
-      const isTimePassed = gameStart <= now;
-      const isLocked = isGameStarted || isTimePassed;
-      
-      console.log(`Game ${game.id}: ${game.homeTeam?.abbreviation} vs ${game.awayTeam?.abbreviation}, status=${gameStatus}, date=${game.date}, gameStart=${gameStart.toISOString()}, isLocked=${isLocked}`);
+      const isLocked = locked(game);
 
       if (game.homeTeam) {
         teamsPlaying.set(game.homeTeam.id, {
@@ -392,6 +224,7 @@ router.get('/available/:leagueId/:week', authMiddleware, async (req, res) => {
       currentPicks: currentPicks.map(p => ({
         id: p.id,
         teamId: p.team_id,
+        gameId: p.game_id,
         team: availProvider.getTeam(p.team_id),
         pickNumber: p.pick_number || 1
       })),
@@ -408,60 +241,8 @@ router.get('/available/:leagueId/:week', authMiddleware, async (req, res) => {
 // Check and update pick results (can be called by a cron job or manually)
 router.post('/update-results', cronAuth, async (req, res) => {
   try {
-    // Get all pending picks for completed games (include sport_id for provider lookup)
-    const pendingPicks = await db.getAll(`
-      SELECT p.*, l.max_strikes, l.season, l.sport_id
-      FROM picks p
-      JOIN leagues l ON p.league_id = l.id
-      WHERE p.result = 'pending'
-    `);
-
-    let updated = 0;
-
-    for (const pick of pendingPicks) {
-      const pickProvider = getProvider(pick.sport_id || 'nfl');
-      const { espnWeek, seasonType } = pickProvider.getProviderPeriodParams(pick.week);
-      const games = await pickProvider.getSchedule(pick.season, espnWeek, seasonType);
-      const game = games.find(g => g.id === pick.game_id);
-
-      if (!game || game.status !== 'STATUS_FINAL') continue;
-
-      const winner = pickProvider.getGameWinner(game);
-      let result;
-
-      if (winner === 'TIE') {
-        // Ties typically count as losses in survivor pools
-        result = 'loss';
-      } else if (winner === pick.team_id) {
-        result = 'win';
-      } else {
-        result = 'loss';
-      }
-
-      // Update pick result
-      await db.run('UPDATE picks SET result = $1 WHERE id = $2', [result, pick.id]);
-
-      // If loss, add strike to member
-      if (result === 'loss') {
-        const member = await db.getOne(`
-          SELECT * FROM league_members WHERE league_id = $1 AND user_id = $2
-        `, [pick.league_id, pick.user_id]);
-
-        if (member) {
-          const newStrikes = member.strikes + 1;
-          const newStatus = newStrikes >= pick.max_strikes ? 'eliminated' : 'active';
-
-          await db.run(`
-            UPDATE league_members SET strikes = $1, status = $2 
-            WHERE league_id = $3 AND user_id = $4
-          `, [newStrikes, newStatus, pick.league_id, pick.user_id]);
-        }
-      }
-
-      updated++;
-    }
-
-    res.json({ success: true, updated });
+    const result = await runScoreJob('survivor', settleSurvivor);
+    res.json({ success: true, ...result });
   } catch (error) {
     console.error('Update results error:', error);
     res.status(500).json({ error: 'Failed to update results' });
@@ -496,8 +277,9 @@ router.get('/reminders/:leagueId/:week', authMiddleware, async (req, res) => {
         AND p.week = $1
       WHERE lm.league_id = $2 
         AND lm.status = 'active'
-        AND p.id IS NULL
-    `, [weekNum, leagueId]);
+      GROUP BY lm.user_id, u.display_name, u.phone
+      HAVING COUNT(DISTINCT p.pick_number) < $3
+    `, [weekNum, leagueId, league.double_pick_weeks?.includes(weekNum) ? 2 : 1]);
 
     res.json({
       success: true,

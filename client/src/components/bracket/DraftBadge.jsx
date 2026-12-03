@@ -193,7 +193,7 @@ export function ProspectDialog({ rank, teamColor, onClose }) {
         <div className={`flex items-center justify-between px-5 py-3.5 border-b ${isDark ? 'border-white/10' : 'border-black/10'}`}>
           <div className="flex items-center gap-2.5">
             <img src={NBA_LOGO} alt="" className="w-7 h-7" />
-            <h2 className="text-lg font-bold text-fg">2026 NBA Draft Board</h2>
+            <h2 className="text-lg font-bold text-fg">NBA Draft Board</h2>
           </div>
           <button onClick={onClose} className="p-1.5 rounded-lg text-fg/60 hover:text-fg hover:bg-fg/10 transition-colors">
             <X className="w-5 h-5" />

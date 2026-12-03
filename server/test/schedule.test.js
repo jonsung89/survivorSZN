@@ -159,3 +159,92 @@ test('live score poller preserves games during an outage and broadcasts recovery
   assert.equal(updates.at(-1).delayed, false);
   assert.equal(updates.at(-1).allGames[0].id, '42');
 });
+
+test('today overview shares dated scoreboards across readers and isolates a league outage', async () => {
+  const date = '2026-12-03';
+  response = async url => {
+    assert.equal(url.searchParams.get('dates'), '20261203');
+    if (url.pathname.includes('/nhl/')) throw new Error('hockey unavailable');
+    if (url.pathname.includes('/mlb/')) return { events: [], leagues: [{ season: {
+      endDate: '2026-11-12T07:59Z', type: { type: 2 }
+    } }] };
+    if (url.pathname.includes('/mens-college-basketball/')) {
+      assert.equal(url.searchParams.get('groups'), '50');
+      return { events: [] };
+    }
+    const game = event('STATUS_IN_PROGRESS', '2026-12-04T01:15Z');
+    game.week = { number: 13 };
+    game.status.type.state = 'in';
+    game.status.type.shortDetail = '5:34 - 2nd';
+    game.competitions[0].competitors = [{ homeAway: 'away', team: { displayName: 'Visitors' }, score: '0' },
+      { homeAway: 'home', team: { displayName: 'Hosts' }, score: { displayValue: '14' } }];
+    return { events: [game] };
+  };
+  const results = await Promise.all([get('/schedule/overview/' + date), get('/schedule/overview/' + date)]);
+  for (const { status, data } of results) {
+    assert.equal(status, 200);
+    const league = sport => data.leagues.find(l => l.sport === sport);
+    assert.equal(data.date, date);
+    assert.equal(league('mlb').offseason, true);
+    assert.equal(league('nhl').unavailable, true);
+    assert.equal(league('ncaab').offseason, false);
+    assert.deepEqual(league('ncaab').games, []);
+    const [game] = league('nfl').games;
+    assert.deepEqual([game.state, game.week, game.away.score, game.home.score], ['live', 13, '0', '14']);
+  }
+  assert.ok(calls.every(url => new URL(url).pathname.endsWith('/scoreboard')));
+  assert.equal(calls.filter(url => url.includes('/nba/')).length, 1);
+});
+
+test('overview rejects impossible dates and signals a full outage', async () => {
+  assert.equal((await get('/schedule/overview/2026-02-30')).status, 400);
+  assert.equal(calls.length, 0);
+  response = () => { throw new Error('all offline'); };
+  assert.equal((await get('/schedule/overview/2026-12-03')).status, 503);
+});
+
+test('MLB season route recognizes the offseason even when ESPN already points to next season', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-03T18:00Z') });
+  let events = [event('STATUS_SCHEDULED', '2027-02-19T05:00Z')];
+  response = () => ({ day: { date: '2027-02-19' }, events, leagues: [{ season: { year: 2027, type: { type: 2 },
+    startDate: '2027-02-18T08:00Z', endDate: '2027-11-12T07:59Z' } }] });
+  let result = await get('/schedule/mlb/season');
+  assert.equal(result.data.isOffseason, true);
+  assert.equal(result.data.season, 2027);
+  assert.equal(result.data.nextGameDate, '2027-02-19');
+  events = []; // An off day inside the season.
+  t.mock.timers.setTime(new Date('2027-07-10T12:00Z').getTime());
+  result = await get('/schedule/mlb/season');
+  assert.equal(result.data.isOffseason, false);
+  assert.equal(result.data.nextGameDate, null);
+});
+
+test('Today cards report the overall and venue records and only real college top-25 ranks', async () => {
+  response = url => {
+    const college = url.pathname.includes('/mens-college-basketball/');
+    const game = event('STATUS_FINAL', '2026-12-03T01:00Z');
+    game.competitions[0] = {
+      neutralSite: college,
+      competitors: [
+        { homeAway: 'away', curatedRank: { current: 99 }, records: [
+          { type: 'road', summary: '4-1' }, { type: 'total', summary: '7-4-1' }] },
+        { homeAway: 'home', curatedRank: { current: 19 }, records: [
+          { name: 'Home', summary: '0-0' }] }
+      ]
+    };
+    return { events: [game] };
+  };
+  const { status, data } = await get('/schedule/overview/2026-12-03');
+  assert.equal(status, 200);
+  const nfl = data.leagues.find(l => l.sport === 'nfl').games[0];
+  const ncaa = data.leagues.find(l => l.sport === 'ncaab').games[0];
+  assert.equal(nfl.away.record, '7-4-1');
+  assert.equal(nfl.away.venueRecord, '4-1');
+  assert.equal(nfl.home.record, null);
+  assert.equal(nfl.home.venueRecord, '0-0');
+  assert.equal(nfl.home.rank, null);
+  assert.equal(ncaa.home.rank, 19);
+  assert.equal(ncaa.away.rank, null);
+  assert.equal(ncaa.away.venueRecord, null);
+  assert.ok(calls.every(url => new URL(url).pathname.endsWith('/scoreboard')));
+});

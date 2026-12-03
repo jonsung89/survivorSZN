@@ -14,28 +14,13 @@ import { useAuth } from '../context/AuthContext';
 import { leagueAPI, userAPI, nflAPI, trackingAPI } from '../api';
 import Loading from '../components/Loading';
 import AppIcon from '../components/AppIcon';
-import { BROADCAST_NETWORKS } from '../sports/nfl/constants';
+import BroadcastLogo from '../components/BroadcastLogo';
 import { getWeekLabel } from '../sports/nfl/weekUtils';
 import { getSportModule, getSportGradient, getSportBadgeClasses } from '../sports';
 import SportBadge from '../components/SportBadge';
 import LeagueMembersDialog from '../components/LeagueMembersDialog';
 import AnnouncementBanner from '../components/AnnouncementBanner';
 import { useThemedLogo } from '../utils/logo';
-
-// Network broadcast info lookup
-const getBroadcastInfo = (broadcast) => {
-  if (!broadcast) return null;
-
-  const broadcastUpper = broadcast.toUpperCase();
-
-  for (const [key, value] of Object.entries(BROADCAST_NETWORKS)) {
-    if (broadcastUpper.includes(key)) {
-      return { name: broadcast, ...value };
-    }
-  }
-
-  return { name: broadcast, logo: null, color: 'text-fg/40' };
-};
 
 export default function Dashboard() {
   const { user } = useAuth();
@@ -52,28 +37,6 @@ export default function Dashboard() {
   const [winnersDialog, setWinnersDialog] = useState({ open: false, leagueName: '', winners: [], prizePool: 0 });
   const [bracketDialog, setBracketDialog] = useState({ open: false, leagueName: '', brackets: [], totalSubmitted: 0 });
   const [membersDialog, setMembersDialog] = useState({ open: false, leagueId: null, leagueName: '', defaultTab: 'winners' });
-  // BroadcastIcon component (same as Schedule.jsx)
-  const BroadcastIcon = ({ broadcast }) => {
-    const [imgError, setImgError] = useState(false);
-    const info = getBroadcastInfo(broadcast);
-    if (!info) return null;
-    
-    if (info.logo && !imgError) {
-      return (
-        <img 
-          src={info.logo} 
-          alt={info.name}
-          title={info.name}
-          className={`w-5 h-5 object-contain ${info.invert ? 'invert' : ''}`}
-          onError={() => setImgError(true)}
-        />
-      );
-    }
-    
-    // Fallback to text only
-    return <span className={`text-xs ${info.color}`}>{info.name}</span>;
-  };
-
   useEffect(() => {
     let cancelled = false;
     
@@ -464,7 +427,7 @@ export default function Dashboard() {
                           {new Date(game.date).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}
                         </span>
                       )}
-                      {game.broadcast && <BroadcastIcon broadcast={game.broadcast} />}
+                      {game.broadcast && <BroadcastLogo broadcast={game.broadcast} />}
                     </div>
                     
                     {/* Teams - compact single line each */}

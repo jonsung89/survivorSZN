@@ -239,6 +239,12 @@ export const nflAPI = {
 
 // Schedule API (multi-sport)
 export const scheduleAPI = {
+  getOverview: async (date, signal) => {
+    const res = await fetch(`${API_URL}/schedule/overview/${date}`, { signal });
+    if (!res.ok) throw new Error('Schedule unavailable');
+    return res.json();
+  },
+
   getSeason: async (sport) => {
     const res = await fetch(`${API_URL}/schedule/${sport}/season`);
     if (!res.ok) throw new Error('Schedule unavailable');

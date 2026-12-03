@@ -1,7 +1,7 @@
 // Daily Sport Factory - Creates a service for any date-based ESPN sport
 // All ESPN sports follow the same API patterns for scoreboard, teams, and summary endpoints
 
-const { fetchWithCache, fetchScoreboard } = require('./espn');
+const { fetchWithCache, fetchScoreboard, datedScoreboardUrl, isOffseason } = require('./espn');
 
 const TEAMS_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
 const GAME_DETAILS_CACHE_TTL = 2 * 60 * 1000; // 2 minutes
@@ -115,7 +115,14 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
     const data = await fetchScoreboard(`${apiBase}/scoreboard`);
     const season = data.leagues?.[0]?.season;
     if (!season?.year || !season.type?.type) throw new Error(`Missing ${sportName} season information`);
-    return { season: season.year, seasonType: season.type.type, date: data.day?.date || new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date()) };
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date());
+    const offseason = isOffseason(data.leagues[0], today);
+    const feedDay = data.day?.date;
+    const nextGameDate = offseason && /^\d{4}-\d{2}-\d{2}$/.test(feedDay) && feedDay > today &&
+      data.events.some(event => (event.competitions?.[0]?.status?.type || event.status?.type)?.name === 'STATUS_SCHEDULED')
+      ? feedDay : null;
+    return { season: season.year, seasonType: season.type.type, date: feedDay || today,
+      isOffseason: offseason, nextGameDate };
   };
 
   /**
@@ -124,10 +131,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
    */
   const getScheduleByDate = async (dateStr, { cacheTtl } = {}) => {
     try {
-      // Convert YYYY-MM-DD to YYYYMMDD for ESPN
-      const espnDate = dateStr.replace(/-/g, '');
-      const groups = sportName === 'NCAAB' ? '&groups=50&limit=500' : '';
-      const url = `${apiBase}/scoreboard?dates=${espnDate}${groups}`;
+      const url = datedScoreboardUrl(apiBase, dateStr, sportName === 'NCAAB');
       console.log(`[${sportName}] Fetching schedule for ${dateStr}: ${url}`);
       const data = await fetchScoreboard(url, cacheTtl);
 

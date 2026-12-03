@@ -167,9 +167,6 @@ export default function BracketChallenge() {
     if (!isTournamentLocked || !challenge?.id) return;
     const refreshResults = async () => {
       try {
-        // First update results from ESPN (processes completed games)
-        await bracketAPI.updateResults();
-        // Then fetch fresh leaderboard with updated scores
         const [lb, tData] = await Promise.all([
           bracketAPI.getLeaderboard(challenge.id),
           bracketAPI.getTournamentData(challenge.season || new Date().getFullYear()),

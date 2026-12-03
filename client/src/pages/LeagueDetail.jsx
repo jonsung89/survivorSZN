@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate, Link, Navigate } from 'react-router-dom';
 import { 
   Trophy, Users, Settings, ChevronLeft, ChevronRight, ArrowLeft,
@@ -28,6 +28,7 @@ export default function LeagueDetail() {
   const tl = useThemedLogo();
 
   const [league, setLeague] = useState(null);
+  const [standingsRevision, setStandingsRevision] = useState(0);
   const [standings, setStandings] = useState([]);
   const [currentWeek, setCurrentWeek] = useState(1);
   const [selectedWeek, setSelectedWeek] = useState(null);
@@ -53,7 +54,6 @@ export default function LeagueDetail() {
   const [isChatCollapsed, setIsChatCollapsed] = useState(true); // Track chat sidebar state
   const [currentWeekTeams, setCurrentWeekTeams] = useState([]); // Teams playing this week
   const [seasonOver, setSeasonOver] = useState(false);
-  const hasTriggeredUpdateRef = useRef(false);
 
   const isCommissioner = league?.commissionerId === user?.id;
 
@@ -83,21 +83,11 @@ export default function LeagueDetail() {
     
     // Otherwise calculate from game status
     const gameStatus = gameStatuses[String(teamId)];
-    if (!gameStatus || gameStatus.state !== 'post') {
-      return pick?.result || null; // Game not finished yet
-    }
-    
-    // Game is final - calculate result from scores
-    const teamScore = parseInt(gameStatus.team?.score) || 0;
-    const opponentScore = parseInt(gameStatus.opponent?.score) || 0;
-    
-    if (teamScore > opponentScore) {
-      return 'win';
-    } else if (teamScore < opponentScore) {
-      return 'loss';
-    } else {
-      return 'loss'; // Ties count as losses in survivor pools
-    }
+    if (!pick?.gameId || pick.gameId !== gameStatus?.gameId || gameStatus.state !== 'post') return pick?.result || null;
+    const teamScore = parseInt(gameStatus.team?.score, 10);
+    const opponentScore = parseInt(gameStatus.opponent?.score, 10);
+    if (!Number.isFinite(teamScore) || !Number.isFinite(opponentScore)) return 'pending';
+    return teamScore > opponentScore ? 'win' : 'loss';
   };
 
   // Helper to get effective strikes
@@ -107,50 +97,18 @@ export default function LeagueDetail() {
   const getEffectiveStrikes = (member, throughWeek) => {
     if (!member) return 0;
 
-    const isWeekScoped = throughWeek != null;
-    // When week-scoped, compute entirely from picks data (DB strikes is cumulative and not week-scoped)
-    let strikes = isWeekScoped ? 0 : (member.strikes || 0);
-
-    const endWeek = isWeekScoped ? throughWeek : currentWeek;
-    const lastWeekToCheck = (isWeekScoped && throughWeek < currentWeek)
-      ? throughWeek  // viewing a past week — all weeks through it are concluded
-      : seasonOver ? currentWeek : currentWeek - 1;
-
-    for (let week = league?.startWeek || 1; week <= endWeek; week++) {
-      // Skip Pro Bowl week
-      if (week === 22) continue;
-
-      const weekData = member.picks?.[week];
-      const weekPicks = weekData?.picks || [];
-      const displayPicks = weekPicks.length > 0
-        ? weekPicks
-        : (weekData?.teamId ? [{ teamId: weekData.teamId, result: weekData.result }] : []);
-
-      if (displayPicks.length === 0 && week <= lastWeekToCheck) {
-        // No pick made for a past week = missed pick = strike
-        const isDoublePick = (league?.doublePickWeeks || []).includes(week);
-        strikes += isDoublePick ? 2 : 1;
-      } else {
-        for (const pick of displayPicks) {
-          const dbResult = pick.result;
-          const effectiveResult = getPickResult(pick, pick.teamId);
-
-          if (isWeekScoped) {
-            // Week-scoped: count ALL losses (both DB-processed and unprocessed)
-            if (dbResult === 'loss' || (dbResult !== 'win' && effectiveResult === 'loss')) {
-              strikes++;
-            }
-          } else {
-            // Current status: only count UNPROCESSED losses (DB strikes already covers processed ones)
-            if (dbResult !== 'loss' && dbResult !== 'win' && effectiveResult === 'loss') {
-              strikes++;
-            }
-          }
-        }
+    const historical = throughWeek != null && throughWeek < currentWeek;
+    let strikes = historical ? 0 : member.strikes || 0;
+    for (const [week, data] of Object.entries(member.picks || {})) {
+      if (Number(week) > (throughWeek ?? currentWeek)) continue;
+      if (historical) strikes += (data.missed || 0) + (data.adjustment || 0);
+      for (const pick of data.picks || []) {
+        if (historical && pick.result === 'loss') strikes++;
+        if (pick.result === 'pending' && getPickResult(pick, pick.teamId) === 'loss') strikes++;
       }
     }
 
-    return strikes;
+    return Math.max(0, strikes);
   };
 
   // Sort standings by effective strikes through the loaded week
@@ -275,39 +233,35 @@ export default function LeagueDetail() {
     if (selectedWeek === null) return;
     
     let cancelled = false;
-    hasTriggeredUpdateRef.current = false;
     
-    const doLoad = async () => {
-      setLoadingStandings(true);
+    let busy = false;
+    const doLoad = async (initial = false) => {
+      if (busy || document.hidden) return;
+      busy = true;
+      if (initial) setLoadingStandings(true);
       try {
         const result = await leagueAPI.getStandings(leagueId, selectedWeek);
-        if (cancelled) return; // Don't update if effect was cleaned up
-        
-        if (result.success && result.standings) {
-          setStandings(result.standings);
-          await fetchGameStatuses(result.standings, selectedWeek);
-        } else if (Array.isArray(result.standings)) {
-          setStandings(result.standings);
-          await fetchGameStatuses(result.standings, selectedWeek);
-        }
-        
-        if (!cancelled) {
-          setLoadedWeek(selectedWeek);
-        }
+        if (cancelled || !Array.isArray(result.standings)) return;
+        setStandings(result.standings);
+        setGameStatuses(result.gameStatuses || {});
+        setLoadedWeek(selectedWeek);
       } catch (error) {
         console.error('Failed to load standings:', error);
-      }
-      if (!cancelled) {
-        setLoadingStandings(false);
+      } finally {
+        busy = false;
+        if (!cancelled) setLoadingStandings(false);
       }
     };
-    
-    doLoad();
-    
+    const refresh = () => doLoad();
+    doLoad(true);
+    const timer = setInterval(refresh, 60000);
+    document.addEventListener('visibilitychange', refresh);
     return () => {
       cancelled = true;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
     };
-  }, [selectedWeek]);
+  }, [leagueId, selectedWeek, standingsRevision]);
 
   const loadData = async () => {
     setLoading(true);
@@ -334,11 +288,10 @@ export default function LeagueDetail() {
 
       // Get current NFL week
       const seasonResult = await nflAPI.getSeason();
-      if (seasonResult.isSeasonOver) {
-        setSeasonOver(true);
-      }
+      const historical = leagueResult.league.season < seasonResult.season;
+      setSeasonOver(historical || seasonResult.isSeasonOver);
       if (seasonResult.week) {
-        let displayWeek = espnToAppWeek(seasonResult.week, seasonResult.seasonType);
+        let displayWeek = historical ? 23 : espnToAppWeek(seasonResult.week, seasonResult.seasonType);
         setCurrentWeek(displayWeek);
         setSelectedWeek(displayWeek);
         
@@ -353,7 +306,7 @@ export default function LeagueDetail() {
             else scheduleWeek = displayWeek - 18;
           }
           
-          const scheduleResult = await nflAPI.getSchedule(scheduleWeek, null, seasonType);
+          const scheduleResult = await nflAPI.getSchedule(scheduleWeek, leagueResult.league.season, seasonType);
           // Handle both array response and { games: [] } response
           const games = Array.isArray(scheduleResult) ? scheduleResult : 
                         (scheduleResult?.games || scheduleResult?.events || []);
@@ -400,144 +353,6 @@ export default function LeagueDetail() {
     setLoading(false);
   };
 
-  // Refresh standings (used after admin actions, not for week changes)
-  const loadStandings = async (week) => {
-    setLoadingStandings(true);
-    try {
-      const result = await leagueAPI.getStandings(leagueId, week);
-      if (result.success && result.standings) {
-        setStandings(result.standings);
-        await fetchGameStatuses(result.standings, week);
-      } else if (Array.isArray(result.standings)) {
-        setStandings(result.standings);
-        await fetchGameStatuses(result.standings, week);
-      }
-      setLoadedWeek(week);
-    } catch (error) {
-      console.error('Failed to load standings:', error);
-    }
-    setLoadingStandings(false);
-  };
-
-  // Fetch game status for all picked teams in the selected week
-  const fetchGameStatuses = async (standingsData, week) => {
-    // Collect all unique team IDs from picks (regardless of visibility - we need game status for all)
-    const teamIds = new Set();
-    standingsData.forEach(member => {
-      const weekData = member.picks?.[week];
-      const weekPicks = weekData?.picks || [];
-      const displayPicks = weekPicks.length > 0 
-        ? weekPicks 
-        : (weekData?.teamId ? [{ teamId: weekData.teamId }] : []);
-      
-      displayPicks.forEach(pick => {
-        if (pick.teamId) {
-          teamIds.add(String(pick.teamId));
-        }
-      });
-    });
-
-    if (teamIds.size === 0) {
-      setGameStatuses({});
-      return;
-    }
-    
-    try {
-      // Fetch game status for each team in parallel
-      const statusPromises = Array.from(teamIds).map(async (teamId) => {
-        try {
-          const status = await nflAPI.getTeamGameStatus(teamId, week);
-          return { teamId, status };
-        } catch (e) {
-          console.log(`Failed to get game status for team ${teamId}:`, e);
-          return { teamId, status: null };
-        }
-      });
-
-      const results = await Promise.all(statusPromises);
-      const newStatuses = {};
-      results.forEach(({ teamId, status }) => {
-        if (status) {
-          newStatuses[teamId] = status;
-        } else {
-          // Mark team as having no game this week (e.g., non-playoff team during playoffs)
-          newStatuses[teamId] = { noGame: true };
-        }
-      });
-      setGameStatuses(newStatuses);
-    } catch (error) {
-      console.error('Failed to fetch game statuses:', error);
-    }
-  };
-
-  // Auto-refresh game statuses for live games
-  useEffect(() => {
-    // Check if any games are live
-    const hasLiveGames = Object.values(gameStatuses).some(g => g?.state === 'in');
-    
-    if (hasLiveGames) {
-      const interval = setInterval(() => {
-        if (standings.length > 0 && selectedWeek) {
-          fetchGameStatuses(standings, selectedWeek);
-        }
-      }, 30000); // Refresh every 30 seconds for live games
-      
-      return () => clearInterval(interval);
-    }
-  }, [gameStatuses, standings, selectedWeek]);
-
-  // Trigger database update when we detect completed games with pending picks
-  useEffect(() => {
-    // Skip if we've already triggered an update for this data set
-    if (hasTriggeredUpdateRef.current) return;
-    
-    const checkAndUpdateResults = async () => {
-      // Check if any picks have completed games but pending results
-      let hasPendingCompletedGames = false;
-      
-      for (const member of standings) {
-        for (let week = league?.startWeek || 1; week <= currentWeek; week++) {
-          const weekData = member.picks?.[week];
-          const weekPicks = weekData?.picks || [];
-          const displayPicks = weekPicks.length > 0 
-            ? weekPicks 
-            : (weekData?.teamId ? [{ teamId: weekData.teamId, result: weekData.result }] : []);
-          
-          for (const pick of displayPicks) {
-            if (pick.result === 'pending' || !pick.result) {
-              const gameStatus = gameStatuses[String(pick.teamId)];
-              if (gameStatus?.state === 'post') {
-                hasPendingCompletedGames = true;
-                break;
-              }
-            }
-          }
-          if (hasPendingCompletedGames) break;
-        }
-        if (hasPendingCompletedGames) break;
-      }
-      
-      if (hasPendingCompletedGames) {
-        hasTriggeredUpdateRef.current = true; // Mark as triggered
-        try {
-          console.log('Detected completed games with pending picks, triggering results update...');
-          const result = await picksAPI.updateResults();
-          if (result.updated > 0) {
-            console.log(`Updated ${result.updated} pick results`);
-            // Don't reload standings here - getEffectiveStrikes already shows correct data
-            // and reloading causes a flicker. The updated data will show on next page load.
-          }
-        } catch (error) {
-          console.error('Failed to update results:', error);
-        }
-      }
-    };
-    
-    if (standings.length > 0 && Object.keys(gameStatuses).length > 0 && currentWeek && league) {
-      checkAndUpdateResults();
-    }
-  }, [gameStatuses, standings.length, currentWeek, league?.startWeek]);
-
   const handleSaveSettings = async () => {
     setSavingSettings(true);
     try {
@@ -578,7 +393,7 @@ export default function LeagueDetail() {
       const result = await leagueAPI.modifyStrikes(leagueId, member.memberId, action, strikeReason, week);
       if (result.success) {
         // Refresh standings and action log
-        loadStandings(selectedWeek);
+        setStandingsRevision(n => n + 1);
         
         // Add to local action log immediately
         const newLogEntry = {
@@ -652,73 +467,35 @@ export default function LeagueDetail() {
     setSavingPick(true);
     
     try {
-      // Submit picks (1 or 2 depending on week type)
-      const results = [];
-      for (let i = 0; i < selectedTeamsForPick.length; i++) {
-        const teamId = selectedTeamsForPick[i];
-        const result = await leagueAPI.setMemberPick(
-          leagueId, 
-          member.memberId, 
-          week, 
-          teamId, 
-          pickReason,
-          i + 1 // pickNumber: 1 or 2
-        );
-        results.push({ teamId, result });
+      const result = await leagueAPI.setMemberPick(leagueId, member.memberId, week, selectedTeamsForPick, pickReason);
+      if (!result.success) {
+        showToast(result.error || 'Failed to set pick', 'error');
+        return;
       }
-      
-      const allSuccess = results.every(r => r.result.success);
-      
-      if (allSuccess) {
-        // Refresh standings
-        loadStandings(selectedWeek);
-        
-        // Add to local action log for each pick
-        for (const { teamId } of results) {
-          const team = NFL_TEAMS[teamId];
-          const newLogEntry = {
-            id: Date.now() + Math.random(),
-            action: 'pick_set',
-            targetUser: member.displayName,
-            week: week,
-            teamId: teamId,
-            teamName: team?.name || teamId,
-            reason: pickReason || 'No reason provided',
-            timestamp: new Date().toISOString(),
-            performedBy: user?.displayName || 'Commissioner'
-          };
-          setActionLog(prev => [newLogEntry, ...prev]);
-        }
-        
-        const teamNames = selectedTeamsForPick.map(id => NFL_TEAMS[id]?.name || id).join(' & ');
-        showToast(`Pick${isDoublePick ? 's' : ''} set for ${member.displayName} - ${getWeekLabel(week)}: ${teamNames}`, 'success');
-      } else {
-        const firstError = results.find(r => !r.result.success);
-        showToast(firstError?.result.error || 'Failed to set pick', 'error');
-      }
+      setStandingsRevision(n => n + 1);
+      setPickDialog(null);
+      setSelectedTeamsForPick([]);
+      setPickReason('');
+      showToast(`Picks saved for ${member.displayName}`, 'success');
+      const actions = await leagueAPI.getActionLog(leagueId);
+      if (actions.success) setActionLog(actions.log || []);
     } catch (error) {
-      showToast('Something went wrong', 'error');
+      showToast('Could not refresh picks. Check the standings and try again.', 'error');
+    } finally {
+      setSavingPick(false);
     }
-    
-    setSavingPick(false);
-    setPickDialog(null);
-    setSelectedTeamsForPick([]);
-    setPickReason('');
   };
 
-  const getPickForWeek = (week) => {
-    return myPicks.find(p => p.week === week);
-  };
-
-  // Get all picks for a week (for double pick weeks)
+  const ownStanding = standings.find(member => member.isMe);
   const getPicksForWeek = (week) => {
+    if (ownStanding?.picks?.[week]) return ownStanding.picks[week].picks || [];
     return myPicks.filter(p => p.week === week).sort((a, b) => (a.pickNumber || 1) - (b.pickNumber || 1));
   };
 
   const needsPickThisWeek = () => {
     if (!league) return false;
     if (seasonOver) return false;
-    const myMember = league.members?.find(m => m.userId === user?.id);
+    const myMember = ownStanding || league.members?.find(m => m.userId === user?.id);
     if (myMember?.status === 'eliminated') return false;
     if (currentWeek < league.startWeek) return false;
     
@@ -1252,14 +1029,14 @@ export default function LeagueDetail() {
           }
           
           // Check if all picks' games are still scheduled or team not playing (can edit)
-          const allGamesScheduled = displayPicks.every(pick => {
-            const gameStatus = gameStatuses[String(pick.teamId)];
-            // Allow edit if: game not started yet, OR team isn't playing (invalid pick)
-            return gameStatus?.state === 'pre' || gameStatus?.noGame;
+          const needsSecondPick = league.doublePickWeeks?.includes(selectedWeek) && displayPicks.length < 2;
+          const hasEditableSlot = needsSecondPick || displayPicks.some(pick => {
+            const game = gameStatuses[String(pick.teamId)];
+            return game?.status === 'STATUS_SCHEDULED' && Date.parse(game.gameDate) > Date.now();
           });
           const myEffectiveStrikes = getEffectiveStrikes(myStanding);
           const isEffectivelyEliminated = myStanding?.status === 'eliminated' || myEffectiveStrikes >= (league?.maxStrikes || 1);
-          const canEdit = allGamesScheduled && !isEffectivelyEliminated && !seasonOver;
+          const canEdit = selectedWeek >= currentWeek && hasEditableSlot && !isEffectivelyEliminated && !seasonOver;
           
           return (
             <>
@@ -1271,7 +1048,7 @@ export default function LeagueDetail() {
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-fg/10 hover:bg-fg/20 rounded-lg text-fg/80 text-sm font-medium transition-colors"
                   >
                     <Edit3 className="w-3.5 h-3.5" />
-                    Edit Pick
+                    {needsSecondPick ? 'Make Second Pick' : 'Edit Pick'}
                   </Link>
                 )}
               </div>
@@ -1954,18 +1731,15 @@ export default function LeagueDetail() {
               const maxStrikes = league.maxStrikes || 1;
               let cumulativeStrikes = 0;
               let eliminatedAfterWeek = null;
+              const myStanding = standings.find(member => member.isMe);
               const lastWeek = seasonOver ? currentWeek : currentWeek - 1;
               for (let w = league.startWeek; w <= lastWeek; w++) {
                 if (w === 22) continue; // Skip Pro Bowl
                 const wPicks = getPicksForWeek(w);
-                const isDP = (league.doublePickWeeks || []).includes(w);
-                if (wPicks.length === 0) {
-                  cumulativeStrikes += isDP ? 2 : 1;
-                } else {
-                  for (const p of wPicks) {
-                    const r = getPickResult(p, p.teamId);
-                    if (r === 'loss') cumulativeStrikes++;
-                  }
+                const weekRecord = myStanding?.picks?.[w];
+                cumulativeStrikes += (weekRecord?.missed || 0) + (weekRecord?.adjustment || 0);
+                for (const p of wPicks) {
+                  if (getPickResult(p, p.teamId) === 'loss') cumulativeStrikes++;
                 }
                 if (cumulativeStrikes >= maxStrikes && eliminatedAfterWeek === null) {
                   eliminatedAfterWeek = w;
@@ -1980,7 +1754,8 @@ export default function LeagueDetail() {
               
               // Determine overall result using effective results from game status
               const hasWin = weekPicks.some(p => getPickResult(p, p.teamId) === 'win');
-              const hasLoss = weekPicks.some(p => getPickResult(p, p.teamId) === 'loss');
+              const missed = myStanding?.picks?.[week]?.missed || 0;
+              const hasLoss = missed > 0 || weekPicks.some(p => getPickResult(p, p.teamId) === 'loss');
               const hasPending = weekPicks.some(p => {
                 const result = getPickResult(p, p.teamId);
                 return !result || result === 'pending';
@@ -2000,7 +1775,7 @@ export default function LeagueDetail() {
                 } else if (hasWin) {
                   bgClass = 'bg-green-500/20 border border-green-500/30';
                 }
-              } else if (week >= league.startWeek && isPastWeek) {
+              } else if (missed > 0) {
                 // Missed pick while still active = strike
                 bgClass = 'bg-red-500/20 border border-red-500/30';
               } else if (week < league.startWeek) {
@@ -2085,8 +1860,8 @@ export default function LeagueDetail() {
                           </div>
                           <span className="text-xs font-medium text-fg/20">OUT</span>
                         </>
-                      ) : (
-                        // Still active but missed — red
+                      ) : !missed ? <span className="text-xs text-fg/40">No pick</span> : (
+                        // Missed slots charged at settlement
                         <>
                           <div className="flex items-center gap-1 mb-1">
                             <div className="w-10 h-10 rounded-full bg-red-500/20 flex items-center justify-center">

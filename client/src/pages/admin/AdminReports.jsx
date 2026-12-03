@@ -4,13 +4,15 @@ import { adminAPI } from '../../api';
 import { useToast } from '../../components/Toast';
 import Loading from '../../components/Loading';
 
+import { tournamentSeason } from '../../sports/ncaab/season';
+
 export default function AdminReports() {
   const { showToast } = useToast();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [generatingTeamId, setGeneratingTeamId] = useState(null);
-  const [season, setSeason] = useState(new Date().getFullYear());
+  const [season, setSeason] = useState(tournamentSeason);
   const abortRef = useRef(false);
   const [selectedTeam, setSelectedTeam] = useState(null);
   const [report, setReport] = useState(null);
@@ -172,7 +174,7 @@ export default function AdminReports() {
             onChange={(e) => setSeason(parseInt(e.target.value))}
             className="bg-surface border border-fg/10 rounded-lg px-3 py-2 text-sm text-fg focus:outline-none"
           >
-            {[2026, 2025, 2024].map(y => (
+            {[tournamentSeason(), tournamentSeason() - 1, tournamentSeason() - 2].map(y => (
               <option key={y} value={y}>{y}</option>
             ))}
           </select>

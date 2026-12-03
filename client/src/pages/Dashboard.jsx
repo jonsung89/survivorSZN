@@ -82,7 +82,7 @@ export default function Dashboard() {
         const [leaguesData, pendingData, seasonData] = await Promise.all([
           leagueAPI.getMyLeagues(),
           userAPI.getPendingPicks(),
-          nflAPI.getSeason()
+          nflAPI.getSeason().catch(() => null)
         ]);
 
         if (cancelled) return;
@@ -116,7 +116,7 @@ export default function Dashboard() {
         // Fetch schedule to get first game time
         if (seasonData?.week) {
           try {
-            const scheduleData = await nflAPI.getSchedule(seasonData.week, null, seasonData.seasonType || 2);
+            const scheduleData = await nflAPI.getSchedule(seasonData.week, seasonData.season, seasonData.seasonType || 2);
 
             if (cancelled) return;
 
@@ -244,37 +244,35 @@ export default function Dashboard() {
     }
   }, [allGames]);
 
-  // Auto-refresh games when week has started (every 60 seconds)
+  // Refresh on kickoff, week rollover and return to the dashboard.
   useEffect(() => {
-    if (!weekStarted || !seasonInfo?.week) return;
-
-    const refreshGames = async () => {
+    let cancelled = false;
+    let busy = false;
+    const refresh = async () => {
+      if (document.hidden || busy) return;
+      busy = true;
       try {
-        // Pass seasonType for playoffs (3) vs regular season (2)
-        const scheduleData = await nflAPI.getSchedule(seasonInfo.week, null, seasonInfo.seasonType || 2);
-        if (scheduleData?.games?.length > 0) {
-          setAllGames(scheduleData.games);
-        }
-      } catch (err) {
-        console.error('Failed to refresh games:', err);
+        const season = await nflAPI.getSeason();
+        const schedule = season.isSeasonOver || season.displayName === 'Offseason' ? { games: [] } :
+          await nflAPI.getSchedule(season.week, season.season, season.seasonType);
+        if (cancelled) return;
+        setSeasonInfo(season);
+        setAllGames(schedule.games);
+        setWeekStarted(schedule.games.some(g => Date.parse(g.date) <= Date.now() && g.status !== 'STATUS_SCHEDULED'));
+      } catch (error) {
+        console.error('Failed to refresh schedule:', error);
+      } finally {
+        busy = false;
       }
     };
-
-    // Refresh if any game is in progress (including halftime)
-    const liveStatuses = ['STATUS_IN_PROGRESS', 'STATUS_HALFTIME', 'STATUS_END_PERIOD'];
-    const hasLiveGames = allGames.some(g => {
-      if (liveStatuses.includes(g.status)) return true;
-      // Also refresh if game time has passed but not final
-      const gameTime = new Date(g.date);
-      const hasStarted = gameTime <= new Date();
-      return hasStarted && g.status !== 'STATUS_FINAL' && g.status !== 'STATUS_SCHEDULED';
-    });
-    
-    if (hasLiveGames) {
-      const interval = setInterval(refreshGames, 60000); // Every 60 seconds
-      return () => clearInterval(interval);
-    }
-  }, [weekStarted, seasonInfo?.week, seasonInfo?.seasonType, allGames]);
+    const interval = setInterval(refresh, 60000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, []);
 
   if (loading) {
     return (

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
 import { 
   ArrowLeft, Calendar, Check, Lock, ChevronLeft, ChevronRight, ChevronDown, ChevronUp,
@@ -17,19 +17,19 @@ export default function MakePick() {
   const [searchParams] = useSearchParams();
   const { showToast } = useToast();
   const tl = useThemedLogo();
-  const tc = useThemedColor();
 
   const [loading, setLoading] = useState(true);
   const [loadingWeek, setLoadingWeek] = useState(null); // Track which week is loading
   const [submitting, setSubmitting] = useState(false);
   const [league, setLeague] = useState(null);
-  const [currentWeek, setCurrentWeek] = useState(18);
+  const [seasonError, setSeasonError] = useState(false);
+  const [currentWeek, setCurrentWeek] = useState(null);
   const [selectedWeek, setSelectedWeek] = useState(null); // Start as null until we know the week
-  const [games, setGames] = useState([]);
+  const [available, setAvailable] = useState(null);
+  const [loadError, setLoadError] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [slotChoice, setSlotChoice] = useState(null);
   const [selectedTeam, setSelectedTeam] = useState(null);
-  const [currentPick, setCurrentPick] = useState(null);
-  const [currentPickLocked, setCurrentPickLocked] = useState(false);
-  const [usedTeams, setUsedTeams] = useState([]);
   const [injuries, setInjuries] = useState({});
   const [teamInfoDialog, setTeamInfoDialog] = useState({ open: false, team: null, data: null, loading: false });
   const [showCoachMark, setShowCoachMark] = useState(false);
@@ -71,13 +71,38 @@ export default function MakePick() {
   }, [leagueId]);
 
   useEffect(() => {
-    if (league && selectedWeek) {
-      loadTeams(selectedWeek);
+    if (!selectedWeek || !league) return;
+    let cancelled = false;
+    async function load() {
+      setLoadingWeek(selectedWeek);
+      setAvailable(null);
+      setSelectedTeam(null);
+      setSlotChoice(null);
+      setInjuries({});
+      setLoadError(false);
+      try {
+        const result = await picksAPI.getAvailableTeams(leagueId, selectedWeek);
+        if (cancelled) return;
+        const data = result.data || result;
+        if (!Array.isArray(data.teams)) throw new Error('Schedule unavailable');
+        setAvailable({ ...data, week: selectedWeek });
+        setLoadingWeek(null);
+        const teamIds = data.teams.map(item => item.team.id);
+        if (teamIds.length) {
+          const info = await nflAPI.getInjuriesForTeams(teamIds).catch(() => ({}));
+          if (!cancelled) setInjuries(info || {});
+        }
+      } catch {
+        if (!cancelled) { setLoadError(true); setLoadingWeek(null); }
+      }
     }
-  }, [selectedWeek, league]);
+    load();
+    return () => { cancelled = true; };
+  }, [selectedWeek, league, leagueId, reload]);
 
   const loadInitialData = async () => {
     setLoading(true);
+    setSeasonError(false);
     try {
       const leagueResult = await leagueAPI.getLeague(leagueId);
       const leagueData = leagueResult.success ? leagueResult.league : leagueResult;
@@ -90,163 +115,52 @@ export default function MakePick() {
       
       setLeague(leagueData);
 
-      // Try to get current week from API, fall back to league start week if it fails
-      let week = leagueData.startWeek || 1;
-      try {
-        const seasonResult = await nflAPI.getSeason();
-        console.log('[MakePick] Season API response:', seasonResult);
-        
-        if (seasonResult.week) {
-          week = espnToAppWeek(seasonResult.week, seasonResult.seasonType);
-        }
-        
-        // Never go below the league's start week
-        if (week < leagueData.startWeek) {
-          week = leagueData.startWeek;
-          console.log('[MakePick] Week below league start, using startWeek:', week);
-        }
-      } catch (seasonError) {
-        console.error('[MakePick] Season API failed, using league startWeek:', seasonError);
-        week = leagueData.startWeek || 1;
-      }
-      
-      console.log('[MakePick] Final current week:', week);
+      const season = await nflAPI.getSeason();
+      if (!season.week || !season.season) throw new Error('Season unavailable');
+      const week = leagueData.season < season.season ? MAX_WEEK :
+        Math.max(leagueData.startWeek || 1, espnToAppWeek(season.week, season.seasonType));
       setCurrentWeek(week);
       
       // Check for week parameter in URL, otherwise use current week
       const urlWeek = searchParams.get('week');
       // Validate URL week is within valid range (league start to 23)
       let targetWeek = urlWeek ? parseInt(urlWeek) : week;
+      if (!Number.isInteger(targetWeek)) targetWeek = week;
+      if (sport.skipPeriods.includes(targetWeek)) targetWeek = 23;
       if (targetWeek > MAX_WEEK) targetWeek = MAX_WEEK;
       if (targetWeek < leagueData.startWeek) targetWeek = leagueData.startWeek;
       setSelectedWeek(targetWeek);
 
-      const picksResult = await picksAPI.getLeaguePicks(leagueId);
-      if (picksResult.usedTeams) {
-        setUsedTeams(picksResult.usedTeams);
-      }
     } catch (error) {
       console.error('Load initial data error:', error);
-      showToast('Failed to load data', 'error');
+      setSeasonError(true);
     }
     setLoading(false);
   };
 
-  const loadTeams = async (week) => {
-    // Clear state immediately to prevent showing stale data
-    setLoadingWeek(week);
-    setCurrentPick(null);
-    setSelectedTeam(null);
-    setCurrentPickLocked(false);
-    
-    try {
-      const result = await picksAPI.getAvailableTeams(leagueId, week);
-      const data = result.success ? result.data || result : result;
-      
-      if (data.teams && data.teams.length > 0) {
-        const gameMap = new Map();
-        
-        for (const item of data.teams) {
-          const gameId = item.game?.id;
-          if (!gameId) continue;
-          
-          if (!gameMap.has(gameId)) {
-            gameMap.set(gameId, {
-              id: gameId,
-              date: item.game.date,
-              venue: item.game.venue,
-              broadcast: item.game.broadcast,
-              odds: item.game.odds,
-              homeTeam: null,
-              awayTeam: null
-            });
-          }
-          
-          const game = gameMap.get(gameId);
-          const teamData = {
-            ...item.team,
-            isLocked: item.isLocked,
-            isUsed: item.isUsed || usedTeams.includes(item.team?.id),
-            isCurrentPick: item.isPickedThisWeek || false
-          };
-          
-          // Debug: Log team data to see if stats are present
-          if (game.homeTeam === null && game.awayTeam === null) {
-            console.log('Team data from API:', {
-              name: item.team?.name,
-              avgPointsFor: item.team?.avgPointsFor,
-              avgPointsAgainst: item.team?.avgPointsAgainst,
-              streak: item.team?.streak,
-              last5: item.team?.last5
-            });
-          }
-          
-          if (item.game.isHome) {
-            game.homeTeam = teamData;
-          } else {
-            game.awayTeam = teamData;
-          }
-        }
-        
-        const gamesArray = Array.from(gameMap.values())
-          .filter(g => g.homeTeam && g.awayTeam)
-          .sort((a, b) => new Date(a.date) - new Date(b.date));
-        
-        setGames(gamesArray);
-        
-        // Fetch injuries for all teams
-        const teamIds = [];
-        gamesArray.forEach(g => {
-          if (g.homeTeam?.id) teamIds.push(g.homeTeam.id);
-          if (g.awayTeam?.id) teamIds.push(g.awayTeam.id);
-        });
-        
-        if (teamIds.length > 0) {
-          try {
-            const injuriesData = await nflAPI.getInjuriesForTeams(teamIds);
-            setInjuries(injuriesData || {});
-          } catch (e) {
-            console.log('Could not fetch injuries:', e);
-            setInjuries({});
-          }
-        }
-        
-        // Check if current pick's game is locked
-        if (data.currentPicks && data.currentPicks.length > 0) {
-          const pick = data.currentPicks[0];
-          setCurrentPick(pick);
-          setSelectedTeam(pick.teamId);
-          
-          // Find if the current pick's team game is locked
-          const currentPickTeam = data.teams.find(t => t.team?.id === pick.teamId);
-          if (currentPickTeam?.isLocked) {
-            setCurrentPickLocked(true);
-          } else {
-            setCurrentPickLocked(false);
-          }
-        } else if (data.currentPick) {
-          // Backward compatibility
-          setCurrentPick(data.currentPick);
-          setSelectedTeam(data.currentPick.teamId);
-          const currentPickTeam = data.teams.find(t => t.team?.id === data.currentPick.teamId);
-          setCurrentPickLocked(currentPickTeam?.isLocked || false);
-        }
-        // Note: if no pick, state is already cleared at the start
-      } else {
-        setGames([]);
-        setSelectedTeam(null);
-        setCurrentPickLocked(false);
-      }
-    } catch (error) {
-      console.error('Load teams error:', error);
-      setGames([]);
-    } finally {
-      setLoadingWeek(null);
+  const data = available?.week === selectedWeek ? available : null;
+  const picks = data?.currentPicks || (data?.currentPick ? [data.currentPick] : []);
+  const pickNumber = data?.isDoublePick
+    ? slotChoice || [1, 2].find(slot => !picks.some(p => (p.pickNumber || 1) === slot)) || 1
+    : 1;
+  const currentPick = picks.find(p => (p.pickNumber || 1) === pickNumber);
+  const currentPickLocked = Boolean(currentPick && !data?.teams.some(item =>
+    item.team.id === currentPick.teamId && !item.isLocked));
+  const games = useMemo(() => {
+    const map = new Map();
+    for (const item of data?.teams || []) {
+      if (!item.game?.id || !item.team) continue;
+      if (!map.has(item.game.id)) map.set(item.game.id, { ...item.game });
+      const game = map.get(item.game.id);
+      const isCurrentPick = item.currentPickNumber === pickNumber ||
+        (!item.currentPickNumber && currentPick?.teamId === item.team.id);
+      game[item.game.isHome ? 'homeTeam' : 'awayTeam'] = { ...item.team, isCurrentPick,
+        isLocked: item.isLocked, isUsed: item.isUsed || (item.isPickedThisWeek && !isCurrentPick) };
     }
-  };
-
+    return [...map.values()].filter(g => g.homeTeam && g.awayTeam).sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
+  }, [data, pickNumber, currentPick?.teamId]);
   const handleSelectTeam = (team) => {
-    if (!team || team.isLocked || (team.isUsed && !team.isCurrentPick)) return;
+    if (currentPickLocked || !team || team.isLocked || (team.isUsed && !team.isCurrentPick)) return;
     if (team.id !== selectedTeam) {
       trackingAPI.event('pick_team_select', { leagueId, leagueName: league?.name, week: selectedWeek, teamName: team.name });
     }
@@ -264,7 +178,8 @@ export default function MakePick() {
       const result = await picksAPI.makePick({
         leagueId,
         week: selectedWeek,
-        teamId: selectedTeam
+        teamId: selectedTeam,
+        pickNumber
       });
 
       if (result.success) {
@@ -290,6 +205,11 @@ export default function MakePick() {
   };
 
   if (loading) return <Loading fullScreen />;
+  if (seasonError) return (
+    <div className="text-center py-12"><p>Schedule unavailable.</p>
+      <button className="mt-3 underline" onClick={loadInitialData}>Try again</button>
+    </div>
+  );
   if (!league || selectedWeek === null) return <Loading fullScreen />;
 
   const startWeek = league.startWeek || league.start_week || 1;
@@ -316,7 +236,7 @@ export default function MakePick() {
       {/* Week Selector */}
       <div className="flex items-center justify-between bg-fg/5 rounded-lg p-1 mb-3 sm:mb-4">
         <button
-          onClick={() => { trackingAPI.event('pick_week_change', { leagueId, fromWeek: selectedWeek, toWeek: Math.max(startWeek, selectedWeek - 1) }); setSelectedWeek(Math.max(startWeek, selectedWeek - 1)); }}
+          onClick={() => { trackingAPI.event('pick_week_change', { leagueId, fromWeek: selectedWeek, toWeek: Math.max(startWeek, selectedWeek === 23 ? 21 : selectedWeek - 1) }); setSelectedWeek(Math.max(startWeek, selectedWeek === 23 ? 21 : selectedWeek - 1)); }}
           disabled={selectedWeek <= startWeek || loadingWeek}
           className="p-2 sm:p-3 hover:bg-fg/10 rounded-lg disabled:opacity-30"
         >
@@ -335,13 +255,25 @@ export default function MakePick() {
           )}
         </div>
         <button
-          onClick={() => { trackingAPI.event('pick_week_change', { leagueId, fromWeek: selectedWeek, toWeek: Math.min(23, selectedWeek + 1) }); setSelectedWeek(Math.min(23, selectedWeek + 1)); }}
+          onClick={() => { trackingAPI.event('pick_week_change', { leagueId, fromWeek: selectedWeek, toWeek: Math.min(MAX_WEEK, selectedWeek === 21 ? 23 : selectedWeek + 1) }); setSelectedWeek(Math.min(MAX_WEEK, selectedWeek === 21 ? 23 : selectedWeek + 1)); }}
           disabled={selectedWeek >= 23 || loadingWeek}
           className="p-2 sm:p-3 hover:bg-fg/10 rounded-lg disabled:opacity-30"
         >
           <ChevronRight className="w-5 h-5 text-fg" />
         </button>
       </div>
+
+      {data?.isDoublePick && (
+        <div className="flex gap-2 mb-3" aria-label="Pick slot">
+          {[1, 2].map(slot => (
+            <button key={slot} type="button" aria-pressed={pickNumber === slot} disabled={submitting}
+              className={`rounded-lg px-4 py-2 text-sm ${pickNumber === slot ? 'bg-green-500/20 text-green-500' : 'bg-fg/5 text-fg/70'}`}
+              onClick={() => { setSlotChoice(slot); setSelectedTeam(null); }}>
+              Pick {slot}
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Coach Mark - First time user tip */}
       {showCoachMark && games.length > 0 && (
@@ -431,7 +363,11 @@ export default function MakePick() {
       )}
 
       {/* Games */}
-      {games.length === 0 ? (
+      {loadingWeek ? <Loading /> : loadError ? (
+        <div className="text-center py-12"><p>Schedule unavailable.</p>
+          <button className="mt-3 underline" onClick={() => setReload(n => n + 1)}>Try again</button>
+        </div>
+      ) : games.length === 0 ? (
         <div className="text-center py-12">
           {selectedWeek > 18 ? (
             <>
@@ -447,7 +383,7 @@ export default function MakePick() {
                 {selectedWeek === 19 && 'Matchups will be set after Week 18 concludes'}
                 {selectedWeek === 20 && 'Matchups will be set after Wild Card games conclude'}
                 {selectedWeek === 21 && 'Matchups will be set after Divisional Round concludes'}
-                {selectedWeek === 22 && 'Matchups will be set after Conference Championships conclude'}
+                {selectedWeek === 23 && 'Matchups will be set after Conference Championships conclude'}
               </p>
             </>
           ) : (
@@ -463,7 +399,7 @@ export default function MakePick() {
             <GameCard 
               key={game.id}
               game={game}
-              selectedTeam={selectedTeam}
+              selectedTeam={selectedTeam ?? currentPick?.teamId}
               onSelectTeam={handleSelectTeam}
               injuries={injuries}
               onTeamInfo={openTeamInfo}
@@ -519,6 +455,7 @@ export default function MakePick() {
 
 // Team Info Dialog Component
 function TeamInfoDialog({ team, data, loading, onClose }) {
+  const tl = useThemedLogo();
   const [activeTab, setActiveTab] = useState('stats');
   
   // Reset to stats tab when team changes
@@ -1163,6 +1100,8 @@ function GameCard({ game, selectedTeam, onSelectTeam, injuries, onTeamInfo }) {
 
 // Expanded game details section
 function ExpandedGameDetails({ away, home, odds, awayInjuries, homeInjuries }) {
+  const tl = useThemedLogo();
+  const tc = useThemedColor();
   const [showAllAwayInjuries, setShowAllAwayInjuries] = useState(false);
   const [showAllHomeInjuries, setShowAllHomeInjuries] = useState(false);
   
@@ -1351,6 +1290,7 @@ function ExpandedGameDetails({ away, home, odds, awayInjuries, homeInjuries }) {
 }
 
 function TeamCard({ team, isSelected, onSelect, isHome, onTeamInfo }) {
+  const tl = useThemedLogo();
   if (!team) return <div className="flex-1" />;
   
   const isDisabled = team.isLocked || (team.isUsed && !team.isCurrentPick);

@@ -58,7 +58,7 @@ const REGION_ALIASES = {
 };
 
 const ROUND_MAP = {
-  'first four': -1,
+  'first four': -1, 'opening round': -1,
   '1st round': 0, 'first round': 0, 'round of 64': 0,
   '2nd round': 1, 'second round': 1, 'round of 32': 1,
   'sweet 16': 2, 'sweet sixteen': 2,
@@ -2092,12 +2092,13 @@ async function syncTournamentFromESPN(season) {
     `SELECT
        COUNT(*) FILTER (WHERE status = 'final') as completed,
        COUNT(*) FILTER (WHERE status = 'in_progress') as live,
+       bool_or(slot_number = 63 AND status = 'final') as championship_final,
        COUNT(*) as total
      FROM tournament_games WHERE tournament_id = $1`,
     [tournamentId]
   );
   let status = 'bracket_set';
-  if (parseInt(gameStats.completed) >= 67) status = 'completed';
+  if (gameStats.championship_final) status = 'completed';
   else if (parseInt(gameStats.completed) > 0 || parseInt(gameStats.live) > 0) status = 'in_progress';
   await db.query('UPDATE tournaments SET status = $1, updated_at = NOW() WHERE id = $2', [status, tournamentId]);
 

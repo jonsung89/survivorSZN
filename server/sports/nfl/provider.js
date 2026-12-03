@@ -17,8 +17,12 @@ class NFLProvider extends BaseSportProvider {
     return nflService.getCurrentSeason();
   }
 
-  async getSchedule(season, period, periodType) {
-    return nflService.getWeekSchedule(season, period, periodType);
+  getSeasonPeriods(season) {
+    return nflService.getSeasonPeriods(season);
+  }
+
+  async getSchedule(season, period, periodType, options) {
+    return nflService.getWeekSchedule(season, period, periodType, options);
   }
 
   async getTeams() {
@@ -89,8 +93,8 @@ class NFLProvider extends BaseSportProvider {
     return nflService.getLeagueStatRankings(statKey);
   }
 
-  async getTeamGameStatus(teamId, period, season) {
-    return nflService.getTeamGameStatus(teamId, period, season);
+  async getTeamGameStatus(teamId, period, season, weekGames) {
+    return nflService.getTeamGameStatus(teamId, period, season, weekGames);
   }
 
   async getTeamSeasonResults(teamId, season) {
@@ -98,22 +102,12 @@ class NFLProvider extends BaseSportProvider {
   }
 
   async isSeasonOver(season) {
-    try {
-      // Check if Super Bowl game (ESPN seasonType 3, week 5) is final
-      const games = await nflService.getWeekSchedule(season, 5, 3);
-      if (Array.isArray(games) && games.length > 0) {
-        return games.every(g => g.status === 'STATUS_FINAL');
-      }
-      // Fallback: date-based check — NFL season for year X ends by March of X+1
-      const now = new Date();
-      const currentNFLSeason = now.getMonth() >= 8 ? now.getFullYear() : now.getFullYear() - 1;
-      return season < currentNFLSeason || (season === currentNFLSeason && now.getMonth() >= 2);
-    } catch (e) {
-      // Fallback: date-based check
-      const now = new Date();
-      const currentNFLSeason = now.getMonth() >= 8 ? now.getFullYear() : now.getFullYear() - 1;
-      return season < currentNFLSeason || (season === currentNFLSeason && now.getMonth() >= 2);
-    }
+    const now = new Date();
+    // A season beginning in September ends the following calendar year.
+    if (now >= new Date(Date.UTC(Number(season) + 1, 2, 1))) return true;
+    if (now.getUTCFullYear() <= Number(season) || now.getUTCMonth() === 0) return false;
+    const games = await nflService.getWeekSchedule(season, 5, 3, { scoresOnly: true });
+    return games.length > 0 && games.every(game => game.status === 'STATUS_FINAL');
   }
 
   clearCache() {

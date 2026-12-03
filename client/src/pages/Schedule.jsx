@@ -1,3 +1,4 @@
+import useDailySchedule from '../hooks/useDailySchedule';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Calendar, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Trophy, TrendingUp, Users, Target, AlertTriangle, ArrowRight } from 'lucide-react';
@@ -163,7 +164,7 @@ export default function Schedule() {
     const urlSport = initialUrlParams.current.sport;
     return (urlSport && SPORT_TABS.some(s => s.id === urlSport)) ? urlSport : 'nfl';
   });
-  const [season, setSeason] = useState(2024);
+  const [season, setSeason] = useState(null);
   const [currentWeek, setCurrentWeek] = useState(1);
   const [currentSeasonType, setCurrentSeasonType] = useState(2);
   const [selectedWeek, setSelectedWeek] = useState(1);
@@ -173,7 +174,7 @@ export default function Schedule() {
   const [loading, setLoading] = useState(true);
   const [scheduleLoading, setScheduleLoading] = useState(false);
   const [showSeasonDropdown, setShowSeasonDropdown] = useState(false);
-  const [currentYear, setCurrentYear] = useState(2024);
+  const [currentYear, setCurrentYear] = useState(null);
   const [expandedGame, setExpandedGame] = useState(null);
   const [gameDetails, setGameDetails] = useState({});
   const [gameInjuries, setGameInjuries] = useState({});
@@ -186,8 +187,15 @@ export default function Schedule() {
     if (urlDate && /^\d{4}-\d{2}-\d{2}$/.test(urlDate)) return urlDate;
     return getLocalDateStr(); // YYYY-MM-DD
   });
-  const [dailySchedule, setDailySchedule] = useState([]);
-  const [dailyLoading, setDailyLoading] = useState(false);
+  const { games: dailySchedule, loading: dailyLoading, error: dailyError, retry: retryDaily } =
+    useDailySchedule(selectedSport === 'nfl' ? null : selectedSport, selectedDate);
+  const [scheduleError, setScheduleError] = useState(false);
+  const [reloadSeason, setReloadSeason] = useState(0);
+  const lastCalendar = useRef(null);
+  const view = useRef({});
+  view.current = { season, selectedWeek, selectedSeasonType };
+  const lastToday = useRef(getLocalDateStr());
+  const [reloadWeek, setReloadWeek] = useState(0);
   const [leagueRanksByStat, setLeagueRanksByStat] = useState({});
   const [leagueRanksLoaded, setLeagueRanksLoaded] = useState(false);
   const [sportStatuses, setSportStatuses] = useState({});
@@ -205,11 +213,14 @@ export default function Schedule() {
   // Fetch NBA prospects for NCAAB games
   useEffect(() => {
     if (selectedSport !== 'ncaab') { setProspects([]); return; }
-    const currentYear = new Date().getFullYear();
-    bracketAPI.getProspectWatch(currentYear).then(data => {
-      setProspects(data?.prospects || []);
+    const year = dailySportSeasons.ncaab?.season;
+    if (!year) return;
+    let cancelled = false;
+    bracketAPI.getProspectWatch(year).then(data => {
+      if (!cancelled) setProspects(data?.prospects || []);
     }).catch(() => {});
-  }, [selectedSport]);
+    return () => { cancelled = true; };
+  }, [selectedSport, dailySportSeasons.ncaab?.season]);
 
   // Map prospects to game IDs (from tournament games) and team IDs (for scheduled games)
   const prospectsByGame = useMemo(() => {
@@ -356,6 +367,7 @@ export default function Schedule() {
     }
   }, [liveGames]);
 
+  const [, refreshFinishedGames] = useState(0);
   // Periodic cleanup of recently finished map (every 60s)
   useEffect(() => {
     const interval = setInterval(() => {
@@ -369,7 +381,7 @@ export default function Schedule() {
         }
       }
       // Force re-render so sorting updates when grace period expires
-      if (changed) setLiveGames(prev => [...prev]);
+      if (changed) refreshFinishedGames(n => n + 1);
     }, 60000);
     return () => clearInterval(interval);
   }, []);
@@ -738,12 +750,12 @@ export default function Schedule() {
     params.set('sport', selectedSport);
     const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
     if (sportTab?.scheduleType === 'weekly') {
-      params.set('week', String(selectedWeek));
+      if (season) params.set('week', String(selectedWeek));
     } else {
       params.set('date', selectedDate);
     }
     setSearchParams(params, { replace: true });
-  }, [selectedSport, selectedWeek, selectedDate, setSearchParams]);
+  }, [selectedSport, selectedWeek, selectedDate, season, setSearchParams]);
 
   const getTeamStandingBadges = (team) => {
     if (!team) return [];
@@ -839,12 +851,12 @@ export default function Schedule() {
     return `${seasonYear}-04-01`;
   };
 
+  const [selectedDailyYears, setSelectedDailyYears] = useState({});
+  const shownDailyYear = selectedDailyYears[selectedSport] || dailySportSeasons[selectedSport]?.season;
+
   const handleDailySeasonChange = (newSeasonYear) => {
     const originalSeasonYear = dailySportSeasons[selectedSport]?.season;
-    setDailySportSeasons(prev => ({
-      ...prev,
-      [selectedSport]: { ...prev[selectedSport], season: newSeasonYear, seasonType: 2 },
-    }));
+    setSelectedDailyYears(prev => ({ ...prev, [selectedSport]: newSeasonYear }));
     setShowDailySeasonDropdown(false);
     if (newSeasonYear === originalSeasonYear) {
       setSelectedDate(getLocalDateStr());
@@ -856,7 +868,14 @@ export default function Schedule() {
   useEffect(() => {
     let cancelled = false;
 
+    let loading = false;
     const loadInitial = async () => {
+      if (loading || cancelled || document.hidden) return;
+      loading = true;
+      const today = getLocalDateStr();
+      const previousDay = lastToday.current;
+      setSelectedDate(date => date === previousDay ? today : date);
+      lastToday.current = today;
       try {
         // Fetch NFL season + all sport statuses in parallel
         const [nflResult, ...dailyResults] = await Promise.allSettled([
@@ -897,11 +916,9 @@ export default function Schedule() {
         setDailySportSeasons(seasonData);
 
         // Auto-select first in-season sport if no URL param was provided
-        let activeSport = selectedSport;
-        if (!initialUrlParams.current.sport) {
+        if (!lastCalendar.current && !initialUrlParams.current.sport) {
           const firstActive = SPORT_TABS.find(s => statuses[s.id] === 'active');
           if (firstActive && firstActive.id !== selectedSport) {
-            activeSport = firstActive.id;
             setSelectedSport(firstActive.id);
           }
         }
@@ -913,41 +930,24 @@ export default function Schedule() {
           const week = result.week;
           const seasonType = result.seasonType || 2;
 
-          setSeason(year);
+          const previous = lastCalendar.current;
+          const followsCurrent = !previous || (view.current.season === previous.season &&
+            view.current.selectedWeek === previous.week && view.current.selectedSeasonType === previous.seasonType);
+          if (followsCurrent) {
+            const linkWeek = previous ? null : Number(initialUrlParams.current.week);
+            setSeason(year);
+            setSelectedWeek(linkWeek >= 1 && linkWeek <= 18 ? linkWeek : week);
+            setSelectedSeasonType(seasonType);
+          }
           setCurrentYear(year);
           setCurrentWeek(week);
           setCurrentSeasonType(seasonType);
-          setSelectedSeasonType(seasonType);
-
-          // Use URL week param on first load if valid, otherwise use current week
-          const urlWeek = initialUrlParams.current.week;
-          let targetWeek = week;
-          if (urlWeek) {
-            const w = parseInt(urlWeek);
-            if (w >= 1 && w <= 18) targetWeek = w;
-            initialUrlParams.current.week = null;
-          }
-          setSelectedWeek(targetWeek);
-
-          // Only load NFL schedule if NFL is the active sport
-          if (activeSport === 'nfl') {
-            if (seasonType === 2) {
-              await loadSchedule(targetWeek, year, 2);
-              setTimeout(() => {
-                const key = `2-${targetWeek}`;
-                const button = weekButtonRefs.current[key];
-                if (button && weekTabsRef.current) {
-                  button.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
-                }
-              }, 100);
-            } else if (seasonType === 3) {
-              await loadAllPlayoffRounds(year);
-            }
-          }
+          lastCalendar.current = result;
         }
       } catch (error) {
         console.error('Failed to load season:', error);
       }
+      loading = false;
       if (!cancelled) {
         setLoading(false);
         setInitialLoadDone(true);
@@ -956,35 +956,52 @@ export default function Schedule() {
 
     loadInitial();
 
+    const timer = setInterval(loadInitial, 15 * 60000);
+    document.addEventListener('visibilitychange', loadInitial);
     return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', loadInitial);
       cancelled = true;
     };
-  }, []);
+  }, [reloadSeason]);
 
   useEffect(() => {
-    // Only load schedule when user changes week/season after initial load
-    if (!initialLoadDone) return;
-    
-    if (selectedSeasonType === 2 && selectedWeek) {
-      loadSchedule(selectedWeek, season, 2);
-      // Auto-scroll to selected week tab
-      setTimeout(() => {
-        const key = `2-${selectedWeek}`;
-        const button = weekButtonRefs.current[key];
-        if (button && weekTabsRef.current) {
-          button.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    if (!initialLoadDone || selectedSport !== 'nfl' || !season) return;
+    let cancelled = false;
+    let busy = false;
+    const load = async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      try {
+        if (selectedSeasonType === 3) {
+          const rounds = await Promise.all(playoffRoundNumbers.map(async round =>
+            [round, (await nflAPI.getSchedule(round, season, 3)).games]
+          ));
+          if (!cancelled) setPlayoffSchedule(Object.fromEntries(rounds.filter(([, games]) => games.length)));
+        } else {
+          const result = await nflAPI.getSchedule(selectedWeek, season, selectedSeasonType);
+          if (!Array.isArray(result.games)) throw new Error('Invalid NFL schedule');
+          if (!cancelled) setSchedule(result.games);
         }
-      }, 100);
-    }
-  }, [selectedWeek, season, selectedSeasonType, initialLoadDone]);
-
-  // Load all playoff rounds when switching to playoffs
-  useEffect(() => {
-    if (!initialLoadDone) return;
-    if (selectedSeasonType === 3) {
-      loadAllPlayoffRounds(season);
-    }
-  }, [selectedSeasonType, season, initialLoadDone]);
+        if (!cancelled) setScheduleError(false);
+      } catch {
+        if (!cancelled) setScheduleError(true);
+      } finally {
+        busy = false;
+        if (!cancelled) setScheduleLoading(false);
+      }
+    };
+    setScheduleLoading(true);
+    load();
+    weekButtonRefs.current[`${selectedSeasonType}-${selectedWeek}`]?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    const interval = setInterval(load, 60000);
+    document.addEventListener('visibilitychange', load);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', load);
+    };
+  }, [selectedSport, selectedWeek, season, selectedSeasonType, initialLoadDone, reloadWeek]);
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -1000,101 +1017,19 @@ export default function Schedule() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Load daily schedule for non-NFL sports
+  const needsRankings = expandedGame != null;
+  // Rankings are displayed inside expanded game cards.
   useEffect(() => {
-    const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
-    if (!sportTab || sportTab.scheduleType !== 'daily') return;
-
-    let cancelled = false;
-    const loadDailySchedule = async () => {
-      setDailyLoading(true);
-      try {
-        const result = await scheduleAPI.getScheduleByDate(selectedSport, selectedDate);
-        if (!cancelled) {
-          setDailySchedule(result.games || []);
-        }
-      } catch (error) {
-        console.error('Failed to load daily schedule:', error);
-        if (!cancelled) setDailySchedule([]);
-      }
-      if (!cancelled) setDailyLoading(false);
-    };
-
-    loadDailySchedule();
-    return () => { cancelled = true; };
-  }, [selectedSport, selectedDate]);
-
-  // Auto-refetch when a scheduled game's start time passes (transition to live)
-  useEffect(() => {
-    const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
-    if (!sportTab || sportTab.scheduleType !== 'daily') return;
-    if (!liveGames || liveGames.length === 0) return;
-
-    // Find games that haven't started yet
-    const scheduledStatuses = new Set(['STATUS_SCHEDULED', 'pre', 'STATUS_POSTPONED']);
-    const getNextCheckTime = () => {
-      const now = Date.now();
-      let soonest = Infinity;
-      let hasOverdue = false;
-
-      for (const game of liveGames) {
-        // Skip games that are already live or final
-        if (isGameLive(game) || isGamePast(game)) continue;
-        // Only care about scheduled games
-        const status = game.status || '';
-        if (!scheduledStatuses.has(status) && status !== '') continue;
-
-        const startTime = game.date ? new Date(game.date).getTime() : 0;
-        if (startTime <= 0) continue;
-
-        if (startTime <= now) {
-          // Game should have started but status hasn't updated
-          hasOverdue = true;
-        } else if (startTime < soonest) {
-          soonest = startTime;
-        }
-      }
-
-      return { hasOverdue, soonest };
-    };
-
-    const { hasOverdue, soonest } = getNextCheckTime();
-
-    // If a game is overdue (start time passed, still scheduled), poll every 30s
-    if (hasOverdue) {
-      const interval = setInterval(async () => {
-        try {
-          const result = await scheduleAPI.getScheduleByDate(selectedSport, selectedDate);
-          if (result.games) setDailySchedule(result.games);
-        } catch { /* ignore */ }
-      }, 30000);
-      return () => clearInterval(interval);
-    }
-
-    // If a game is starting soon, set a timeout to start checking at start time
-    if (soonest < Infinity) {
-      const delay = Math.max(0, soonest - Date.now());
-      const timer = setTimeout(async () => {
-        try {
-          const result = await scheduleAPI.getScheduleByDate(selectedSport, selectedDate);
-          if (result.games) setDailySchedule(result.games);
-        } catch { /* ignore */ }
-      }, delay);
-      return () => clearTimeout(timer);
-    }
-  }, [selectedSport, selectedDate, liveGames]);
-
-  // Preload league-wide rankings for season-average stat labels shown on cards.
-  useEffect(() => {
+    if (!needsRankings) return;
     let cancelled = false;
 
     const loadLeagueRanks = async () => {
       setLeagueRanksLoaded(false);
       const config = SEASON_STATS_CONFIG[selectedSport] || SEASON_STATS_CONFIG.nfl;
       let statKeys = [...new Set(config.map((s) => s.rankingsKey || s.key).filter(Boolean))];
-      // NCAAB has a much larger team pool; only prefetch Opp PPG rank (missing from scoreboard metadata).
+      // Use the scoreboard ranks for college games. Full D1 rankings load on demand.
       if (selectedSport === 'ncaab') {
-        statKeys = statKeys.filter((k) => k === 'avgPointsAgainst');
+        statKeys = [];
       }
 
       if (statKeys.length === 0) {
@@ -1132,7 +1067,7 @@ export default function Schedule() {
     return () => {
       cancelled = true;
     };
-  }, [selectedSport]);
+  }, [selectedSport, needsRankings]);
 
   // Handle sport tab change
   const handleSportChange = (sportId) => {
@@ -1146,53 +1081,9 @@ export default function Schedule() {
     // Reset date to today for daily sports
     const sportTab = SPORT_TABS.find(s => s.id === sportId);
     if (sportTab?.scheduleType === 'daily') {
+      setSelectedDailyYears(prev => ({ ...prev, [sportId]: null }));
       setSelectedDate(getLocalDateStr());
     }
-  };
-
-  const loadSchedule = async (week, targetSeason, seasonType) => {
-    setScheduleLoading(true);
-    try {
-      const result = await nflAPI.getSchedule(week, targetSeason, seasonType);
-      if (result.games) {
-        setSchedule(result.games);
-      } else {
-        setSchedule([]);
-      }
-    } catch (error) {
-      console.error('Failed to load schedule:', error);
-      setSchedule([]);
-    }
-    setScheduleLoading(false);
-  };
-
-  const loadAllPlayoffRounds = async (targetSeason) => {
-    setScheduleLoading(true);
-    try {
-      const results = await Promise.all(
-        playoffRoundNumbers.map(async (round) => {
-          try {
-            const result = await nflAPI.getSchedule(round, targetSeason, 3);
-            return { round, games: result.games || [] };
-          } catch (e) {
-            console.error(`Failed to load playoff round ${round}:`, e);
-            return { round, games: [] };
-          }
-        })
-      );
-      
-      const playoffData = {};
-      results.forEach(({ round, games }) => {
-        if (games.length > 0) {
-          playoffData[round] = games;
-        }
-      });
-      setPlayoffSchedule(playoffData);
-    } catch (error) {
-      console.error('Failed to load playoff schedule:', error);
-      setPlayoffSchedule({});
-    }
-    setScheduleLoading(false);
   };
 
   const handleSeasonChange = (newSeason) => {
@@ -2630,8 +2521,8 @@ export default function Schedule() {
               </h1>
               {dailySportSeasons[selectedSport] && (
                 <p className="text-fg/60 text-sm sm:text-base mt-1">
-                  {formatSeasonYear(selectedSport, dailySportSeasons[selectedSport].season)}{' '}
-                  {getSeasonTypeLabel(dailySportSeasons[selectedSport].seasonType)}
+                  {formatSeasonYear(selectedSport, shownDailyYear)}{' '}
+                  {shownDailyYear === dailySportSeasons[selectedSport].season && getSeasonTypeLabel(dailySportSeasons[selectedSport].seasonType)}
                 </p>
               )}
             </div>
@@ -2642,7 +2533,7 @@ export default function Schedule() {
                   onClick={() => setShowDailySeasonDropdown(!showDailySeasonDropdown)}
                   className="flex items-center gap-2 px-4 py-2 bg-fg/10 hover:bg-fg/15 rounded-lg transition-colors text-fg text-sm font-medium"
                 >
-                  {formatSeasonYear(selectedSport, dailySportSeasons[selectedSport].season)}
+                  {formatSeasonYear(selectedSport, shownDailyYear)}
                   <ChevronDown className={`w-4 h-4 transition-transform ${showDailySeasonDropdown ? 'rotate-180' : ''}`} />
                 </button>
 
@@ -2653,7 +2544,7 @@ export default function Schedule() {
                         key={year}
                         onClick={() => handleDailySeasonChange(year)}
                         className={`w-full px-4 py-2.5 text-left text-sm transition-colors ${
-                          year === dailySportSeasons[selectedSport]?.season
+                          year === shownDailyYear
                             ? 'bg-fg/20 text-fg font-semibold'
                             : 'text-fg hover:bg-fg/10'
                         }`}
@@ -2683,6 +2574,11 @@ export default function Schedule() {
             <div className="glass-card rounded-xl p-12 text-center">
               <div className="w-8 h-8 border-2 border-fg/30 border-t-transparent rounded-full animate-spin mx-auto mb-3" />
               <p className="text-fg/50">Loading schedule...</p>
+            </div>
+          ) : dailyError ? (
+            <div role="alert" className="glass-card rounded-xl p-8 text-center">
+              <p>Schedule unavailable. Try again in a moment.</p>
+              <button className="mt-3 underline" onClick={retryDaily}>Try again</button>
             </div>
           ) : liveGames.length === 0 ? (
             <div className="glass-card rounded-xl p-8 sm:p-12 text-center">
@@ -2717,6 +2613,11 @@ export default function Schedule() {
             </div>
           )}
         </>
+      ) : !season ? (
+        <div role="alert" className="glass-card rounded-xl p-8 text-center">
+              <p>Schedule unavailable. Try again in a moment.</p>
+              <button className="mt-3 underline" onClick={() => setReloadSeason(n => n + 1)}>Try again</button>
+            </div>
       ) : (
         /* NFL weekly rendering - all existing code preserved */
         <>
@@ -2729,7 +2630,7 @@ export default function Schedule() {
               <p className="text-fg/60 text-sm sm:text-base mt-1">
                 {selectedSeasonType === 3
                   ? `${season} Playoffs`
-                  : `${season} Regular Season`
+                  : `${season} ${selectedSeasonType === 1 ? 'Preseason' : 'Regular Season'}`
                 }
               </p>
             </div>
@@ -2885,6 +2786,11 @@ export default function Schedule() {
             <div className="glass-card rounded-xl p-12 text-center">
               <div className="w-8 h-8 border-2 border-nfl-blue border-t-transparent rounded-full animate-spin mx-auto mb-3" />
               <p className="text-fg/50">Loading schedule...</p>
+            </div>
+          ) : scheduleError ? (
+            <div role="alert" className="glass-card rounded-xl p-8 text-center">
+              <p>Schedule unavailable. Try again in a moment.</p>
+              <button className="mt-3 underline" onClick={() => setReloadWeek(n => n + 1)}>Try again</button>
             </div>
           ) : selectedSeasonType === 3 ? (
             /* Playoffs - All rounds on one page */

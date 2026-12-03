@@ -1,31 +1,12 @@
 // NFL Data Service - ESPN API Integration with Enhanced Stats
-const { parseBoxscoreSeasonStats } = require('./espn');
+const { fetchWithCache, fetchScoreboard, clearCache: clearEspnCache, parseBoxscoreSeasonStats } = require('./espn');
 const API_BASE = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl';
 
-// Helper to convert our app week numbers to ESPN API format
-// Our app: weeks 1-18 = regular season, weeks 19-22 = playoffs
-// ESPN API: seasonType 2 + weeks 1-18 = regular season
-//           seasonType 3 + weeks 1-5 = playoffs (Wild Card=1, Divisional=2, Conference=3, Pro Bowl=4, Super Bowl=5)
-const getEspnWeekParams = (week) => {
-  if (week <= 18) {
-    return { espnWeek: week, seasonType: 2 };
-  }
-  // Playoff weeks: 19=Wild Card(1), 20=Divisional(2), 21=Conference(3), 23=Super Bowl(5)
-  // Note: Week 22 is Pro Bowl - skip it (no survivor picks)
-  if (week === 23) {
-    return { espnWeek: 5, seasonType: 3 }; // Super Bowl is week 5 in ESPN
-  }
-  return { espnWeek: week - 18, seasonType: 3 };
-};
-
-// Cache for API responses
-const cache = new Map();
-const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+const { getEspnWeekParams } = require('../sports/nfl/week-utils');
 
 // Function to clear cache (for debugging)
 const clearCache = () => {
-  console.log(`[Cache] Clearing ${cache.size} cached entries`);
-  cache.clear();
+  clearEspnCache();
   leagueRankingsCache = null;
   leagueRankingsCacheTime = 0;
   standingsRanksCache = null;
@@ -37,33 +18,9 @@ let leagueRankingsCache = null;
 let leagueRankingsCacheTime = 0;
 const RANKINGS_CACHE_TTL = 60 * 60 * 1000; // 1 hour
 let standingsRanksCache = null;
+let standingsRanksCacheSeason;
 let standingsRanksCacheTime = 0;
 const STANDINGS_RANKS_CACHE_TTL = 6 * 60 * 60 * 1000; // 6 hours
-
-const fetchWithCache = async (url, ttl = CACHE_TTL) => {
-  const cached = cache.get(url);
-  if (cached && Date.now() - cached.timestamp < ttl) {
-    return cached.data;
-  }
-
-  try {
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`ESPN API error: ${response.status}`);
-    }
-
-    const data = await response.json();
-    cache.set(url, { data, timestamp: Date.now() });
-    return data;
-  } catch (error) {
-    console.error(`Fetch error for ${url}:`, error.message);
-    if (cached) {
-      console.warn('Using stale cache due to fetch error');
-      return cached.data;
-    }
-    throw error;
-  }
-};
 
 const parseCoreTeamId = (teamRef) => {
   if (!teamRef) return null;
@@ -72,7 +29,7 @@ const parseCoreTeamId = (teamRef) => {
 };
 
 const getStandingsRanksMap = async (season) => {
-  if (standingsRanksCache && Date.now() - standingsRanksCacheTime < STANDINGS_RANKS_CACHE_TTL) {
+  if (standingsRanksCacheSeason === season && standingsRanksCache && Date.now() - standingsRanksCacheTime < STANDINGS_RANKS_CACHE_TTL) {
     return standingsRanksCache;
   }
 
@@ -125,9 +82,11 @@ const getStandingsRanksMap = async (season) => {
     }
   } catch (error) {
     console.warn('[NFL] standings rank map unavailable:', error.message);
+    return rankMap;
   }
 
   standingsRanksCache = rankMap;
+  standingsRanksCacheSeason = season;
   standingsRanksCacheTime = Date.now();
   return rankMap;
 };
@@ -405,140 +364,49 @@ const getLeagueStatRankings = async (statKey) => {
 };
 
 // Get current NFL season info
-let cachedCurrentSeasonYear = null;
+const getCurrentSeasonYear = async () => (await getCurrentSeason()).season;
 
-const getCurrentSeasonYear = async () => {
-  if (cachedCurrentSeasonYear) return cachedCurrentSeasonYear;
-  
-  try {
-    const data = await fetchWithCache(`${API_BASE}/scoreboard`, 60 * 60 * 1000);
-    cachedCurrentSeasonYear = data.season?.year || new Date().getFullYear();
-    // console.log('Current NFL season:', cachedCurrentSeasonYear);
-    return cachedCurrentSeasonYear;
-  } catch (error) {
-    const now = new Date();
-    cachedCurrentSeasonYear = now.getMonth() >= 8 ? now.getFullYear() : now.getFullYear() - 1;
-    return cachedCurrentSeasonYear;
+async function getSeasonPeriods(season) {
+  const data = await fetchScoreboard(`${API_BASE}/scoreboard?seasontype=2&week=1&dates=${season}`, 3600000);
+  const league = data.leagues?.[0];
+  if (!Array.isArray(league?.calendar) || Number(league.season?.year) !== Number(season)) {
+    throw new Error('NFL season calendar unavailable');
   }
-};
+  return league.calendar.flatMap(phase => {
+    const type = Number(phase.value);
+    if (![2, 3].includes(type)) return [];
+    return (phase.entries || []).filter(e => type !== 3 || Number(e.value) !== 4).map(e => ({
+      week: type === 2 ? Number(e.value) : 18 + Number(e.value),
+      start: Date.parse(e.startDate), end: Date.parse(e.endDate),
+    }));
+  }).filter(p => Number.isFinite(p.start) && Number.isFinite(p.end));
+}
 
 const getCurrentSeason = async () => {
-  try {
-    const data = await fetchWithCache(`${API_BASE}/scoreboard`);
-    
-    // Get the base values from ESPN
-    let season = data.season?.year || new Date().getFullYear();
-    let seasonType = data.season?.type || 2;
-    let week = data.week?.number;
-    let displayName = data.week?.teamsOnBye ? `Week ${week}` : 'Offseason';
-    
-    console.log(`[getCurrentSeason] ESPN returned: season=${season}, seasonType=${seasonType}, week=${week}, displayName=${displayName}`);
-    
-    // If ESPN didn't return a week number, calculate a reasonable default
-    if (!week) {
-      const now = new Date();
-      const month = now.getMonth(); // 0 = January
-      
-      if (month >= 8) {
-        // September-December: likely regular season
-        // NFL season starts first week of September
-        const septFirst = new Date(now.getFullYear(), 8, 1);
-        const weeksSinceSept = Math.floor((now - septFirst) / (7 * 24 * 60 * 60 * 1000));
-        week = Math.min(Math.max(1, weeksSinceSept + 1), 18);
-        console.log(`[getCurrentSeason] Calculated regular season week: ${week}`);
-      } else if (month <= 1) {
-        // January-February: likely playoffs
-        seasonType = 3;
-        week = month === 0 ? 1 : 3; // January = Wild Card/Divisional, February = Conference/Super Bowl
-        console.log(`[getCurrentSeason] Assumed playoff week: ${week}`);
-      } else {
-        // March-August: offseason, default to week 1
-        week = 1;
-        console.log(`[getCurrentSeason] Offseason, defaulting to week 1`);
-      }
+  const data = await fetchScoreboard(`${API_BASE}/scoreboard`);
+  const league = data.leagues?.[0];
+  const season = Number(league?.season?.year ?? data.season?.year);
+  if (!Number.isInteger(season) || season <= 0) throw new Error('Missing NFL season');
+  const now = Date.now();
+  for (const phase of league?.calendar || []) {
+    const period = phase.entries?.find(entry =>
+      Date.parse(entry.startDate) <= now && now < Date.parse(entry.endDate) + 60000
+    );
+    if (period && [1, 2, 3].includes(Number(phase.value))) {
+      return { season, seasonType: Number(phase.value), week: Number(period.value), displayName: period.label };
     }
-    
-    // If ESPN says offseason or we're past week 18, check if playoffs have started
-    // Playoffs typically run in January, so check for playoff games
-    const now = new Date();
-    const month = now.getMonth(); // 0 = January
-    
-    if (displayName === 'Offseason' || (seasonType === 2 && week >= 18)) {
-      // Check if we're in January/February (playoff months)
-      if (month === 0 || month === 1) {
-        // console.log('Checking for playoff games...');
-        
-        // Try to fetch playoff schedule (seasonType=3)
-        // Wild Card = week 1, Divisional = week 2, Conference = week 3, Super Bowl = week 5
-        for (let playoffWeek = 1; playoffWeek <= 5; playoffWeek++) {
-          try {
-            const playoffUrl = `${API_BASE}/scoreboard?seasontype=3&week=${playoffWeek}`;
-            const playoffData = await fetchWithCache(playoffUrl, 5 * 60 * 1000); // 5 min cache
-            
-            if (playoffData.events && playoffData.events.length > 0) {
-              // Found playoff games - check if any are upcoming or in progress
-              const hasUpcomingOrLive = playoffData.events.some(event => {
-                const gameDate = new Date(event.date);
-                const status = event.status?.type?.state;
-                // Game is upcoming (future date) or currently in progress
-                return gameDate > now || status === 'in' || status === 'pre';
-              });
-              
-              if (hasUpcomingOrLive) {
-                // Use this playoff week
-                season = playoffData.season?.year || season;
-                seasonType = 3;
-                week = playoffWeek;
-                
-                const playoffLabels = {
-                  1: 'Wild Card',
-                  2: 'Divisional',
-                  3: 'Conference Championships',
-                  4: 'Pro Bowl',
-                  5: 'Super Bowl'
-                };
-                displayName = playoffLabels[playoffWeek] || `Playoff Week ${playoffWeek}`;
-                
-                console.log(`[getCurrentSeason] Found playoff games: ${displayName} (Week ${week}, SeasonType ${seasonType})`);
-                break;
-              }
-            }
-          } catch (playoffError) {
-            // console.log(`No playoff week ${playoffWeek} games found`);
-          }
-        }
-      }
-    }
-    
-    console.log(`[getCurrentSeason] Final result: season=${season}, seasonType=${seasonType}, week=${week}`);
-    return { season, seasonType, week, displayName };
-  } catch (error) {
-    console.error('Get current season error:', error);
-    
-    // Smart fallback based on current date
-    const now = new Date();
-    const month = now.getMonth();
-    const year = now.getMonth() >= 8 ? now.getFullYear() : now.getFullYear() - 1;
-    
-    let fallbackWeek = 1;
-    let fallbackSeasonType = 2;
-    
-    if (month >= 8) {
-      // September-December: estimate regular season week
-      const septFirst = new Date(now.getFullYear(), 8, 1);
-      fallbackWeek = Math.min(Math.max(1, Math.floor((now - septFirst) / (7 * 24 * 60 * 60 * 1000)) + 1), 18);
-    } else if (month <= 1) {
-      // January-February: likely playoffs
-      fallbackSeasonType = 3;
-      fallbackWeek = month === 0 ? 1 : 3;
-    }
-    
-    console.log(`[getCurrentSeason] Using fallback: season=${year}, seasonType=${fallbackSeasonType}, week=${fallbackWeek}`);
-    return { season: year, seasonType: fallbackSeasonType, week: fallbackWeek };
   }
+  const start = Date.parse(league?.season?.startDate);
+  const end = Date.parse(league?.season?.endDate);
+  if (now < start || now > end || data.season?.type === 4) {
+    return { season, seasonType: 2, week: 1, displayName: 'Offseason' };
+  }
+  if (data.week?.number && data.season?.type) {
+    return { season, seasonType: data.season.type, week: data.week.number, displayName: data.week.text || `Week ${data.week.number}` };
+  }
+  throw new Error('Missing NFL calendar week');
 };
 
-// Get team's season results (all completed games)
 const getTeamSeasonResults = async (teamId, season) => {
   try {
     // During playoffs, ESPN only returns playoff games by default
@@ -629,18 +497,14 @@ const getTeamSeasonResults = async (teamId, season) => {
 };
 
 // Get schedule for a specific week with enhanced team data
-const getWeekSchedule = async (season, week, seasonType = 2) => {
+const getWeekSchedule = async (season, week, seasonType = 2, { scoresOnly = false } = {}) => {
   try {
     const url = `${API_BASE}/scoreboard?seasontype=${seasonType}&week=${week}&dates=${season}`;
     console.log(`[getWeekSchedule] =================================`);
     console.log(`[getWeekSchedule] URL: ${url}`);
     console.log(`[getWeekSchedule] Season: ${season}, Week: ${week}, SeasonType: ${seasonType}`);
-    const data = await fetchWithCache(url);
-
-    if (!data.events) {
-      console.log('[getWeekSchedule] No events in scoreboard response');
-      return [];
-    }
+    const data = await fetchScoreboard(url);
+    if (!data.events.length) return [];
 
     console.log(`[getWeekSchedule] Found ${data.events.length} games for ${seasonType === 3 ? 'playoff' : 'regular season'} week ${week}`);
 
@@ -654,7 +518,7 @@ const getWeekSchedule = async (season, week, seasonType = 2) => {
 
     // Fetch season results for all teams in parallel
     console.log(`[getWeekSchedule] Fetching season results for ${teamIds.size} teams with season=${season}...`);
-    const seasonResultsPromises = Array.from(teamIds).map(async (id) => {
+    const seasonResultsPromises = (scoresOnly ? [] : Array.from(teamIds)).map(async (id) => {
       try {
         const results = await getTeamSeasonResults(id, season);
         return [id, results];
@@ -666,7 +530,7 @@ const getWeekSchedule = async (season, week, seasonType = 2) => {
     
     const seasonResultsArray = await Promise.all(seasonResultsPromises);
     const seasonResultsMap = new Map(seasonResultsArray);
-    const standingsRanksMap = await getStandingsRanksMap(season);
+    const standingsRanksMap = scoresOnly ? new Map() : await getStandingsRanksMap(season);
     
     // Debug: Log summary of what we fetched
     console.log('[getWeekSchedule] === Season Results Summary ===');
@@ -764,11 +628,11 @@ const getWeekSchedule = async (season, week, seasonType = 2) => {
 
       // Parse score from competitor (can be string, number, or object)
       const parseScore = (competitor) => {
-        if (!competitor?.score) return null;
+        if (competitor?.score == null || competitor.score === '') return null;
         if (typeof competitor.score === 'object') {
-          return parseInt(competitor.score.displayValue || competitor.score.value || 0);
+          return parseInt(competitor.score.displayValue ?? competitor.score.value);
         }
-        return parseInt(competitor.score) || 0;
+        return parseInt(competitor.score);
       };
 
       // Build team data object
@@ -841,7 +705,7 @@ const getWeekSchedule = async (season, week, seasonType = 2) => {
         date: event.date,
         name: event.name,
         shortName: event.shortName,
-        status: competition?.status?.type?.name || 'STATUS_SCHEDULED',
+        status: competition?.status?.type?.name || event.status?.type?.name || 'STATUS_UNKNOWN',
         statusDetail: competition?.status?.type?.shortDetail || '',
         period: competition?.status?.period || null,
         clock: competition?.status?.displayClock || null,
@@ -853,8 +717,7 @@ const getWeekSchedule = async (season, week, seasonType = 2) => {
       };
     });
   } catch (error) {
-    console.error('Get week schedule error:', error);
-    return [];
+    throw error;
   }
 };
 
@@ -921,8 +784,9 @@ const hasGameStarted = (gameDate) => new Date(gameDate) <= new Date();
 
 const getGameWinner = (game) => {
   if (game.status !== 'STATUS_FINAL') return null;
-  const homeScore = parseInt(game.homeTeam?.score) || 0;
-  const awayScore = parseInt(game.awayTeam?.score) || 0;
+  const homeScore = parseInt(game.homeTeam?.score);
+  const awayScore = parseInt(game.awayTeam?.score);
+  if (!Number.isFinite(homeScore) || !Number.isFinite(awayScore)) return null;
   if (homeScore === awayScore) return 'TIE';
   return homeScore > awayScore ? game.homeTeam.id : game.awayTeam.id;
 };
@@ -1898,7 +1762,7 @@ const getTeamInfo = async (teamId) => {
  * Get current game status for a team in a specific week
  * Returns score, period, clock, situation, and recent plays
  */
-const getTeamGameStatus = async (teamId, week, season = null) => {
+const getTeamGameStatus = async (teamId, week, season = null, weekGames = null) => {
   try {
     // Get current season if not provided
     if (!season) {
@@ -1908,7 +1772,7 @@ const getTeamGameStatus = async (teamId, week, season = null) => {
     
     // Get week schedule (handle playoff weeks)
     const { espnWeek, seasonType } = getEspnWeekParams(week);
-    const games = await getWeekSchedule(season, espnWeek, seasonType);
+    const games = weekGames || await getWeekSchedule(season, espnWeek, seasonType);
     
     // Find the game for this team
     const game = games.find(g => 
@@ -1928,7 +1792,7 @@ const getTeamGameStatus = async (teamId, week, season = null) => {
     let state = 'pre';
     if (game.status === 'STATUS_FINAL') {
       state = 'post';
-    } else if (game.status === 'STATUS_IN_PROGRESS') {
+    } else if (['STATUS_IN_PROGRESS', 'STATUS_HALFTIME', 'STATUS_END_PERIOD'].includes(game.status)) {
       state = 'in';
     }
     
@@ -1947,7 +1811,7 @@ const getTeamGameStatus = async (teamId, week, season = null) => {
         name: team.name,
         abbreviation: team.abbreviation,
         logo: team.logo,
-        score: team.score ?? 0,
+        score: team.score,
         isHome,
         record: team.record || null,
         streak: team.streak || null,
@@ -1959,7 +1823,7 @@ const getTeamGameStatus = async (teamId, week, season = null) => {
         name: opponent.name,
         abbreviation: opponent.abbreviation,
         logo: opponent.logo,
-        score: opponent.score ?? 0,
+        score: opponent.score,
         record: opponent.record || null,
         streak: opponent.streak || null,
         avgPointsFor: opponent.avgPointsFor || null,
@@ -2002,6 +1866,7 @@ const getTeamGameStatus = async (teamId, week, season = null) => {
 };
 
 module.exports = {
+  getSeasonPeriods,
   getCurrentSeason,
   getWeekSchedule,
   getEspnWeekParams,

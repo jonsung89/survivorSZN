@@ -159,10 +159,13 @@ setupSocketHandlers(io);
 const scoresNs = setupScoresNamespace(io);
 const LiveScorePoller = require('./services/live-score-poller');
 const liveScorePoller = new LiveScorePoller(scoresNs);
-liveScorePoller.start();
+const { startScoreJobs } = require('./services/score-jobs');
+const { settleSurvivor } = require('./services/survivor');
 
 // Initialize database and start server
 initDb().then(() => {
+  liveScorePoller.start();
+  startScoreJobs({ survivor: settleSurvivor, brackets: bracketRoutes.settleBrackets });
   server.listen(PORT, () => {
     console.log(`🏈 SurvivorSZN server running on port ${PORT}`);
     console.log(`🔌 WebSocket server ready`);

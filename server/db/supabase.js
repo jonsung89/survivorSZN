@@ -1,4 +1,6 @@
 const { Pool } = require('pg');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const pool = new Pool({
   host: process.env.SUPABASE_DB_HOST,
@@ -67,10 +69,11 @@ async function initDb() {
         result TEXT DEFAULT 'pending',
         game_id TEXT,
         created_at TIMESTAMPTZ DEFAULT NOW(),
-        updated_at TIMESTAMPTZ DEFAULT NOW(),
-        UNIQUE(league_id, user_id, week)
+        updated_at TIMESTAMPTZ DEFAULT NOW()
       )
     `);
+
+    await client.query(fs.readFileSync(path.join(__dirname, 'migrations/002_survivor_schema.sql'), 'utf8'));
 
     // Create sports reference table
     await client.query(`
@@ -598,6 +601,21 @@ async function initDb() {
   }
 }
 
+async function transaction(work) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await work(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 // Database wrapper with similar API to previous SQLite wrapper
 const db = {
   query: async (text, params) => {
@@ -624,4 +642,4 @@ const db = {
   }
 };
 
-module.exports = { initDb, db, pool };
+module.exports = { initDb, db, pool, transaction };

@@ -1,0 +1,219 @@
+.schedule-day-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem 1rem;
+  margin: 1rem 0 .8rem;
+  padding-bottom: .8rem;
+  border-bottom: 1px solid rgb(var(--color-fg) / .12);
+}
+.schedule-day-controls, .schedule-date-stepper, .schedule-date-stepper label,
+.schedule-day-count, .schedule-card-meta, .schedule-card-context,
+.schedule-network, .schedule-live-status, .schedule-live-word, .schedule-game-venue {
+  display: flex;
+  align-items: center;
+}
+.schedule-day-controls { gap: .5rem; }
+.schedule-date-stepper {
+  background: rgb(var(--color-surface));
+  border: 1px solid rgb(var(--color-fg) / .16);
+  border-radius: .7rem;
+}
+.schedule-date-stepper button, .schedule-card-expand {
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: rgb(var(--color-fg) / .7);
+}
+.schedule-date-stepper button { width: 2.5rem; height: 2.5rem; border-radius: .6rem; }
+.schedule-date-stepper label {
+  position: relative;
+  gap: .5rem;
+  min-height: 2.5rem;
+  padding: 0 .5rem;
+  font-size: .9375rem;
+  font-weight: 650;
+  border-inline: 1px solid rgb(var(--color-fg) / .08);
+}
+.schedule-date-stepper label svg { color: rgb(var(--color-fg) / .6); }
+.schedule-date-stepper input { position: absolute; inset: 0; width: 100%; height: 100%; cursor: pointer; opacity: 0; }
+.schedule-date-stepper label:focus-within, .schedule-date-stepper button:focus-visible,
+.schedule-back-today:focus-visible, .schedule-card-expand:focus-visible, .schedule-team:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.schedule-back-today { min-height: 2.5rem; padding-inline: .3rem; font-size: .875rem; font-weight: 600; }
+.schedule-day-count { gap: .65rem; color: rgb(var(--color-fg) / .66); font-size: .875rem; font-variant-numeric: tabular-nums; }
+.schedule-count-live { border-left: 1px solid rgb(var(--color-fg) / .22); padding-left: .65rem; font-weight: 650; }
+.schedule-delay {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  font-size: .875rem;
+  margin: 0 0 .7rem;
+  color: rgb(var(--color-rank-mid));
+}
+.schedule-scorecard {
+  --schedule-live: #ff8983;
+  position: relative;
+  padding: .65rem 1rem 1rem;
+  cursor: pointer;
+  background: rgb(var(--color-surface));
+  border: 1px solid rgb(var(--color-fg) / .13);
+  border-radius: .875rem;
+  transition: border-color .16s;
+}
+.light .schedule-scorecard { --schedule-live: #b62d36; }
+.schedule-scorecard[data-expanded="true"] { border-color: rgb(var(--color-fg) / .32); }
+.schedule-card-meta { justify-content: space-between; gap: .6rem; margin-bottom: .45rem; }
+.schedule-card-context { flex-wrap: wrap; gap: .3rem .7rem; min-width: 0; }
+.schedule-live-status, .schedule-status-text {
+  gap: .5rem;
+  font-weight: 600;
+  font-size: .8125rem;
+  line-height: 1.25;
+  color: rgb(var(--color-fg) / .75);
+  font-variant-numeric: tabular-nums;
+}
+.schedule-live-word { gap: .35rem; color: var(--schedule-live); font-weight: 700; }
+.schedule-live-word::before { content: ''; width: .375rem; height: .375rem; border-radius: 50%; background: currentColor; }
+.schedule-network { border-left: 1px solid rgb(var(--color-fg) / .16); padding-left: .65rem; min-height: 1rem; }
+.schedule-network .broadcast-logo { height: 1.125rem; max-width: 3.15rem; }
+.schedule-game-note, .schedule-game-venue { color: rgb(var(--color-fg) / .64); font-size: .8125rem; }
+.schedule-game-venue { gap: .35rem; padding-top: .85rem; }
+.schedule-card-expand { width: 2.5rem; height: 2.5rem; margin: -.35rem -.5rem -.35rem 0; border-radius: .5rem; }
+.schedule-card-expand[aria-expanded="true"] svg { transform: rotate(180deg); }
+.schedule-scoreboard {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto auto auto minmax(0, 1fr);
+  grid-template-areas: 'away awayScore divider homeScore home';
+  gap: .5rem;
+}
+.schedule-team { display: flex; align-items: center; gap: .65rem; min-width: 0; text-align: left; }
+.schedule-team-away { grid-area: away; }
+.schedule-team-home { grid-area: home; flex-direction: row-reverse; text-align: right; }
+.schedule-team-logo, .schedule-team-fallback { width: 2.5rem; height: 2.5rem; flex: none; object-fit: contain; }
+.schedule-team-fallback {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: #38383e;
+  color: #fff;
+  font-size: .65rem;
+  font-weight: 700;
+}
+.schedule-team-copy { min-width: 0; }
+.schedule-team-name { display: block; font-size: 1rem; font-weight: 650; line-height: 1.2; overflow-wrap: anywhere; }
+.schedule-team-name > span { vertical-align: baseline; margin-right: .25rem; }
+.schedule-team-record { display: flex; flex-wrap: wrap; gap: 0 .45rem; color: rgb(var(--color-fg) / .62); font-size: .8125rem; }
+.schedule-team-record:not(:empty) { margin-top: .2rem; }
+.schedule-team-home .schedule-team-record { justify-content: flex-end; }
+.schedule-team[data-trailing="true"] .schedule-team-name, .schedule-score.muted-score { color: rgb(var(--color-fg) / .61); }
+.schedule-score {
+  font-size: 1.75rem;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.away-score { grid-area: awayScore; }
+.home-score { grid-area: homeScore; }
+.schedule-score-divider { grid-area: divider; color: rgb(var(--color-fg) / .42); font-size: .875rem; }
+@media (hover: hover) {
+  .schedule-scorecard:hover { border-color: rgb(var(--color-fg) / .27); }
+  .schedule-date-stepper button:hover, .schedule-card-expand:hover { background: rgb(var(--color-fg) / .07); }
+  .schedule-team:hover .schedule-team-name, .schedule-back-today:hover { text-decoration: underline; }
+}
+@media (max-width: 639px) {
+  .schedule-scorecard { padding: .6rem .85rem .85rem; }
+  .schedule-scoreboard {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'away awayScore' 'home homeScore';
+    gap: .6rem .7rem;
+  }
+  .schedule-team-home { flex-direction: row; text-align: left; }
+  .schedule-team-home .schedule-team-record { justify-content: flex-start; }
+  .schedule-team-logo, .schedule-team-fallback { width: 1.95rem; height: 1.95rem; }
+  .schedule-score-divider { display: none; }
+  .schedule-score { font-size: 1.4rem; text-align: right; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .schedule-score.score-animate { animation: none; }
+}
+
+.nfl-schedule-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .6rem 1.5rem;
+  padding-bottom: .85rem;
+  margin: 0 0 1rem;
+  border-bottom: 1px solid rgb(var(--color-fg) / .12);
+}
+.nfl-season-controls, .nfl-week-controls, .nfl-week-title {
+  display: flex;
+  align-items: center;
+}
+.nfl-season-controls { margin-top: .15rem; gap: .65rem; }
+.nfl-inline-select { display: inline-flex; align-items: center; position: relative; color: rgb(var(--color-fg) / .78); }
+.nfl-inline-select + .nfl-inline-select::before {
+  content: '';
+  width: 1px;
+  height: .85rem;
+  background: rgb(var(--color-fg) / .18);
+  margin-right: .65rem;
+}
+.nfl-inline-select select {
+  appearance: none;
+  background: transparent;
+  font-size: .9rem;
+  font-weight: 600;
+  min-height: 2.5rem;
+  border-radius: .3rem;
+  padding-right: 1.1rem;
+  cursor: pointer;
+}
+.nfl-inline-select svg { position: absolute; right: .05rem; pointer-events: none; }
+.nfl-schedule-header option { color: rgb(var(--color-fg)); background: rgb(var(--color-surface)); }
+.nfl-week-controls { gap: .8rem; flex-direction: row-reverse; }
+.nfl-week-stepper {
+  display: grid;
+  grid-template-columns: 2.75rem minmax(8.5rem, auto) 2.75rem;
+  align-items: stretch;
+  min-height: 3.4rem;
+  border-radius: .75rem;
+  border: 1px solid rgb(var(--color-fg) / .16);
+  background: rgb(var(--color-surface));
+}
+.nfl-week-stepper button { display: grid; place-items: center; border-radius: .7rem; }
+.nfl-week-stepper button:disabled { opacity: .3; cursor: default; }
+.nfl-week-stepper label {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: .35rem .6rem;
+  border-inline: 1px solid rgb(var(--color-fg) / .1);
+}
+.nfl-week-title { gap: .3rem; font-size: 1rem; line-height: 1.2; font-weight: 700; }
+.nfl-week-dates { margin-top: .15rem; font-size: .78rem; line-height: 1.2; color: rgb(var(--color-fg) / .65); }
+.nfl-week-dates:empty { display: none; }
+.nfl-week-stepper select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.nfl-schedule-header button:focus-visible, .nfl-inline-select select:focus-visible, .nfl-week-stepper label:focus-within {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.nfl-back-current { min-height: 2.75rem; color: rgb(var(--color-fg) / .75); font-size: .875rem; font-weight: 600; }
+@media (hover: hover) {
+  .nfl-week-stepper button:enabled:hover, .nfl-week-stepper label:hover { background: rgb(var(--color-fg) / .05); }
+  .nfl-back-current:hover, .nfl-inline-select:hover { color: rgb(var(--color-fg)); text-decoration: underline; }
+}
+@media (max-width: 639px) {
+  .nfl-schedule-header { display: grid; }
+  .nfl-week-controls { flex-direction: row; flex-wrap: wrap; }
+  .nfl-week-controls:empty { display: none; }
+  .nfl-week-stepper { flex: 1 1 12rem; grid-template-columns: 2.75rem minmax(0, 1fr) 2.75rem; }
+}

@@ -89,6 +89,22 @@ test('NFL season route follows the dated calendar even if feed week metadata is 
   assert.equal(data.isSeasonOver, false);
 });
 
+test('NFL weekly schedule includes its own season’s selectable weeks and dates from the same scoreboard', async () => {
+  const league = { season: {year: 2020}, calendar: [
+    { value: '2', entries: [{ value: '17', label: 'Week 17', detail: 'Dec 30-Jan 5' }] },
+    { value: '4' }
+  ] };
+  response = () => ({events: [], leagues: [league]});
+  const {status, data} = await get('/nfl/schedule/17?season=2020&seasonType=2');
+  assert.equal(status, 200);
+  assert.deepEqual(data.games, []);
+  assert.deepEqual(data.periods, [{seasonType: 2, week: 17, label: 'Week 17', dates: 'Dec 30-Jan 5'}]);
+  // Empty scoreboards already require confirmation from both origins.
+  assert.deepEqual(calls.map(url => new URL(url).search), Array(2).fill('?seasontype=2&week=17&dates=2020'));
+  const other = await get('/nfl/schedule/17?season=2021&seasonType=2');
+  assert.deepEqual(other.data.periods, []);
+});
+
 test('NFL season ends when the Super Bowl is final and remains finished the next fall', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-02-14T18:00Z') });
   const provider = getProvider('nfl');

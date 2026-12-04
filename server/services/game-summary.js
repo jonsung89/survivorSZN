@@ -26,6 +26,25 @@ function teamSummary(side, sport, showVenue) {
   };
 }
 
+function periodScores(competitors = [], sport) {
+  const scoresFor = side => {
+    const team = competitors.find(c => c.homeAway === side);
+    if (!team) return null;
+    const points = value => value == null || value === '' || !Number.isFinite(Number(value)) ? null : Number(value);
+    return {
+      team: { abbreviation: team.team?.abbreviation, logo: team.team?.logo },
+      scores: (team.linescores || []).map(score => {
+        const value = score?.displayValue ?? score?.value;
+        return sport === 'mlb' && String(value).toUpperCase() === 'X' ? 'X' : points(value);
+      }),
+      total: points(team.score),
+    };
+  };
+  const away = scoresFor('away');
+  const home = scoresFor('home');
+  return away && home && (away.scores.some(v => v != null) || home.scores.some(v => v != null)) ? { away, home } : null;
+}
+
 function gameSummary(event, sport) {
   const competition = event.competitions?.[0];
   const teams = competition?.competitors || [];
@@ -41,6 +60,7 @@ function gameSummary(event, sport) {
   }
   return {
     id: event.id, date: event.date, week: event.week?.number, season: event.season?.year, seasonType: event.season?.type, state,
+    linescores: periodScores(teams, sport),
     timeTBA: competition?.timeValid === false || event.timeValid === false,
     detail: status.shortDetail || status.description || '',
     broadcast: featuredBroadcast?.names?.[0] || '',
@@ -52,4 +72,4 @@ function gameSummary(event, sport) {
   };
 }
 
-module.exports = { gameSummary };
+module.exports = { gameSummary, periodScores };

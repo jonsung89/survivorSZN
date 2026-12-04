@@ -1,16 +1,8 @@
-const { fetchWithCache, parseBoxscoreSeasonStats, parseLastFiveGames } = require('./espn');
+const { fetchGameSummary, parseBoxscoreSeasonStats, parseLastFiveGames } = require('./espn');
 const { apiBase } = require('./college-football');
 const { getRecentOpponentRanks } = require('./recent-opponent-ranks');
 
-function lineScore(side) {
-  if (!side) return null;
-  const points = value => value == null || value === '' || !Number.isFinite(Number(value)) ? null : Number(value);
-  return {
-    team: { abbreviation: side.team?.abbreviation, logo: side.team?.logo },
-    scores: (side.linescores || []).map(score => points(score.displayValue ?? score.value)),
-    total: points(side.score),
-  };
-}
+const { periodScores } = require('./game-summary');
 
 function playerBox(boxscore) {
   // FBS column labels differ from the NFL, especially for passing and defense.
@@ -31,22 +23,18 @@ function playerBox(boxscore) {
   return populated.length ? { type: 'football', displayGroups: populated, teams } : null;
 }
 
-async function getFootballGameDetails(gameId, { cacheTtl = 120000 } = {}) {
+async function getFootballGameDetails(gameId, { cacheTtl = 120000, final = false, live = false } = {}) {
   let data;
   try {
-    data = await fetchWithCache(apiBase + '/summary?event=' + encodeURIComponent(gameId), cacheTtl);
+    data = await fetchGameSummary(apiBase + '/summary?event=' + encodeURIComponent(gameId), gameId, cacheTtl, { live, final });
   } catch (error) {
     if (error.status === 400 || error.status === 404) return null;
     throw error;
   }
   const header = data?.header;
-  if (!header?.id || !header.competitions?.[0]) throw new Error('College football summary unavailable');
-  if (String(header.id) !== gameId || (header.league?.slug && header.league.slug !== 'college-football')) return null;
   const competition = header.competitions[0];
   const scheduled = competition.status?.type?.state === 'pre';
   const competitors = competition.competitors || [];
-  const away = lineScore(competitors.find(c => c.homeAway === 'away'));
-  const home = lineScore(competitors.find(c => c.homeAway === 'home'));
   const box = data.boxscore;
   const statsFor = side => Object.fromEntries((box?.teams?.find(t => t.homeAway === side)?.statistics || [])
     .filter(s => s.name && s.displayValue != null).map(s => [s.name, s.displayValue]));
@@ -75,7 +63,7 @@ async function getFootballGameDetails(gameId, { cacheTtl = 120000 } = {}) {
     seasonAverages: scheduled ? parseBoxscoreSeasonStats(box) : null,
     teamStats: !scheduled && box?.teams?.length ? { home: statsFor('home'), away: statsFor('away') } : null,
     playerStats: playerBox(box),
-    linescores: away && home && (away.scores.length || home.scores.length) ? { away, home } : null,
+    linescores: periodScores(competitors),
     scoringPlays: (data.scoringPlays || []).map(play => ({
       quarter: play.period?.number, time: play.clock?.displayValue, team: play.team?.abbreviation,
       description: play.text, awayScore: play.awayScore, homeScore: play.homeScore

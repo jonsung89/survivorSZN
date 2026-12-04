@@ -1,5 +1,6 @@
 // NFL Data Service - ESPN API Integration with Enhanced Stats
-const { fetchWithCache, fetchScoreboard, clearCache: clearEspnCache, parseBoxscoreSeasonStats, parseLastFiveGames } = require('./espn');
+const { periodScores } = require('./game-summary');
+const { statCategories, fetchGameSummary, fetchWithCache, fetchScoreboard, clearCache: clearEspnCache, parseBoxscoreSeasonStats, parseLastFiveGames } = require('./espn');
 const API_BASE = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl';
 
 const { getEspnWeekParams } = require('../sports/nfl/week-utils');
@@ -7,6 +8,8 @@ const { getEspnWeekParams } = require('../sports/nfl/week-utils');
 // Function to clear cache (for debugging)
 const clearCache = () => {
   clearEspnCache();
+  nflLeagueStatsCache = null;
+  nflLeagueStatsCacheTime = 0;
   leagueRankingsCache = null;
   leagueRankingsCacheTime = 0;
   standingsRanksCache = null;
@@ -16,6 +19,7 @@ const clearCache = () => {
 // League-wide rankings cache (longer TTL since rankings don't change often)
 let leagueRankingsCache = null;
 let leagueRankingsCacheTime = 0;
+let leagueRankingsSeason;
 const RANKINGS_CACHE_TTL = 60 * 60 * 1000; // 1 hour
 let standingsRanksCache = null;
 let standingsRanksCacheSeason;
@@ -93,19 +97,14 @@ const getStandingsRanksMap = async (season) => {
 
 // Fetch and calculate league-wide rankings for all 32 teams
 const getLeagueRankings = async () => {
-  // Return cached rankings if still valid
-  if (leagueRankingsCache && Date.now() - leagueRankingsCacheTime < RANKINGS_CACHE_TTL) {
-    return leagueRankingsCache;
-  }
-  
-  // console.log('Calculating league-wide rankings...');
-  
   try {
-    // Get current season first
     const season = await getCurrentSeasonYear();
-    
+    if (season === leagueRankingsSeason && leagueRankingsCache && Date.now() - leagueRankingsCacheTime < RANKINGS_CACHE_TTL) {
+      return leagueRankingsCache;
+    }
+
     // Fetch all teams
-    const teamsData = await fetchWithCache(`${API_BASE}/teams`, 60 * 60 * 1000);
+    const teamsData = await fetchWithCache(`${API_BASE}/teams`, 60 * 60 * 1000, d => !!d?.sports?.[0]?.leagues?.[0]?.teams?.length);
     const teams = teamsData?.sports?.[0]?.leagues?.[0]?.teams || [];
     
     // Fetch stats and schedule for each team in parallel
@@ -116,12 +115,12 @@ const getLeagueRankings = async () => {
         
         try {
           const [statsData, scheduleData] = await Promise.all([
-            fetchWithCache(`${API_BASE}/teams/${teamId}/statistics?season=${season}`, 30 * 60 * 1000).catch(() => null),
-            fetchWithCache(`${API_BASE}/teams/${teamId}/schedule?season=${season}`, 30 * 60 * 1000).catch(() => null)
+            fetchWithCache(`${API_BASE}/teams/${teamId}/statistics?season=${season}`, 30 * 60 * 1000, d => Array.isArray(statCategories(d))),
+            fetchWithCache(`${API_BASE}/teams/${teamId}/schedule?season=${season}`, 30 * 60 * 1000, d => Array.isArray(d?.events))
           ]);
           
           // Parse stats
-          const categories = statsData?.results?.stats?.categories || [];
+          const categories = statCategories(statsData) || [];
           const stats = {};
           categories.forEach(cat => {
             cat.stats?.forEach(stat => {
@@ -162,19 +161,19 @@ const getLeagueRankings = async () => {
             }
           });
           
-          const gamesPlayed = completedGames || 1;
+          const gamesPlayed = completedGames;
           
           return {
             teamId,
-            passingYPG: stats.netPassingYardsPerGame || (stats.netPassingYards / gamesPlayed) || 0,
-            passingTD: stats.passingTouchdowns || 0,
-            passingTDPG: (stats.passingTouchdowns || 0) / gamesPlayed,
-            rushingYPG: (stats.rushingYards || 0) / gamesPlayed,
-            rushingTD: stats.rushingTouchdowns || 0,
-            rushingTDPG: (stats.rushingTouchdowns || 0) / gamesPlayed,
-            rushingYPC: stats.yardsPerRushAttempt || 0,
-            pointsFor: totalPointsFor / gamesPlayed,
-            pointsAgainst: totalPointsAgainst / gamesPlayed
+            passingYPG: stats.netPassingYardsPerGame ?? (gamesPlayed && stats.netPassingYards != null ? stats.netPassingYards / gamesPlayed : null),
+            passingTD: stats.passingTouchdowns,
+            passingTDPG: gamesPlayed && stats.passingTouchdowns != null ? stats.passingTouchdowns / gamesPlayed : null,
+            rushingYPG: gamesPlayed && stats.rushingYards != null ? stats.rushingYards / gamesPlayed : null,
+            rushingTD: stats.rushingTouchdowns,
+            rushingTDPG: gamesPlayed && stats.rushingTouchdowns != null ? stats.rushingTouchdowns / gamesPlayed : null,
+            rushingYPC: stats.yardsPerRushAttempt,
+            pointsFor: gamesPlayed ? totalPointsFor / gamesPlayed : null,
+            pointsAgainst: gamesPlayed ? totalPointsAgainst / gamesPlayed : null
           };
         } catch (e) {
           return null;
@@ -183,11 +182,12 @@ const getLeagueRankings = async () => {
     );
     
     // Filter out nulls
-    const validStats = teamStats.filter(s => s !== null);
+    if (teamStats.some(team => !team)) throw new Error('Team rankings temporarily unavailable');
+    const validStats = teamStats;
     
     // Calculate rankings for each stat (1 = best)
     const calculateRanks = (arr, key, higherIsBetter = true) => {
-      const sorted = [...arr].sort((a, b) => higherIsBetter ? b[key] - a[key] : a[key] - b[key]);
+      const sorted = arr.filter(team => Number.isFinite(team[key])).sort((a, b) => higherIsBetter ? b[key] - a[key] : a[key] - b[key]);
       const ranks = {};
       sorted.forEach((item, idx) => {
         ranks[item.teamId] = idx + 1;
@@ -210,6 +210,7 @@ const getLeagueRankings = async () => {
     // console.log('League rankings calculated for', validStats.length, 'teams');
     
     // Cache the results
+    leagueRankingsSeason = season;
     leagueRankingsCache = rankings;
     leagueRankingsCacheTime = Date.now();
     
@@ -228,14 +229,15 @@ const getLeagueRankings = async () => {
  */
 let nflLeagueStatsCache = null;
 let nflLeagueStatsCacheTime = 0;
+let nflLeagueStatsSeason;
 const NFL_LEAGUE_STATS_CACHE_TTL = 60 * 60 * 1000; // 1 hour
 
 const getLeagueStatRankings = async (statKey) => {
   try {
     // Fetch ALL teams' stats (cached as a batch for 1 hour)
-    if (!nflLeagueStatsCache || Date.now() - nflLeagueStatsCacheTime > NFL_LEAGUE_STATS_CACHE_TTL) {
-      const season = await getCurrentSeasonYear();
-      const teamsData = await fetchWithCache(`${API_BASE}/teams`, 60 * 60 * 1000);
+    const season = await getCurrentSeasonYear();
+    if (!nflLeagueStatsCache || season !== nflLeagueStatsSeason || Date.now() - nflLeagueStatsCacheTime > NFL_LEAGUE_STATS_CACHE_TTL) {
+      const teamsData = await fetchWithCache(`${API_BASE}/teams`, 60 * 60 * 1000, d => !!d?.sports?.[0]?.leagues?.[0]?.teams?.length);
       const teams = teamsData?.sports?.[0]?.leagues?.[0]?.teams || [];
 
       console.log(`[NFL] Fetching league stat rankings for ${teams.length} teams...`);
@@ -247,12 +249,12 @@ const getLeagueStatRankings = async (statKey) => {
 
           try {
             const [statsData, scheduleData] = await Promise.all([
-              fetchWithCache(`${API_BASE}/teams/${teamId}/statistics?season=${season}`, 30 * 60 * 1000).catch(() => null),
-              fetchWithCache(`${API_BASE}/teams/${teamId}/schedule?season=${season}`, 30 * 60 * 1000).catch(() => null)
+              fetchWithCache(`${API_BASE}/teams/${teamId}/statistics?season=${season}`, 30 * 60 * 1000, d => Array.isArray(statCategories(d))),
+              fetchWithCache(`${API_BASE}/teams/${teamId}/schedule?season=${season}`, 30 * 60 * 1000, d => Array.isArray(d?.events))
             ]);
 
             // Parse ESPN stats into a map
-            const categories = statsData?.results?.stats?.categories || [];
+            const categories = statCategories(statsData) || [];
             const statsMap = {};
             categories.forEach(cat => {
               (cat.stats || []).forEach(stat => {
@@ -284,20 +286,12 @@ const getLeagueStatRankings = async (statKey) => {
               }
             });
 
-            const gamesPlayed = completedGames || 1;
-            // Add computed stats to the map
-            statsMap['avgPointsFor'] = {
-              value: totalPointsFor / gamesPlayed,
-              displayValue: (totalPointsFor / gamesPlayed).toFixed(1),
-              rank: null,
-              rankDisplayValue: null
-            };
-            statsMap['avgPointsAgainst'] = {
-              value: totalPointsAgainst / gamesPlayed,
-              displayValue: (totalPointsAgainst / gamesPlayed).toFixed(1),
-              rank: null,
-              rankDisplayValue: null
-            };
+            if (completedGames) {
+              for (const [key, total] of [['avgPointsFor', totalPointsFor], ['avgPointsAgainst', totalPointsAgainst]]) {
+                const value = total / completedGames;
+                statsMap[key] = { value, displayValue: value.toFixed(1) };
+              }
+            }
 
             return {
               team: {
@@ -315,7 +309,9 @@ const getLeagueStatRankings = async (statKey) => {
         })
       );
 
-      nflLeagueStatsCache = results.filter(Boolean);
+      if (results.some(team => !team)) throw new Error('Team rankings temporarily unavailable');
+      nflLeagueStatsSeason = season;
+      nflLeagueStatsCache = results;
       nflLeagueStatsCacheTime = Date.now();
       console.log(`[NFL] League stat rankings cached for ${nflLeagueStatsCache.length} teams`);
     }
@@ -359,7 +355,7 @@ const getLeagueStatRankings = async (statKey) => {
     return rankings;
   } catch (error) {
     console.error('[NFL] getLeagueStatRankings error:', error.message);
-    return null;
+    throw error;
   }
 };
 
@@ -723,6 +719,7 @@ const getWeekSchedulePage = async (season, week, seasonType = 2, { scoresOnly = 
         clock: competition?.status?.displayClock || null,
         venue: competition?.venue?.fullName,
         broadcast: competition?.broadcasts?.[0]?.names?.[0] || '',
+        linescores: periodScores(competition?.competitors),
         homeTeam: buildTeamData(homeCompetitor, true),
         awayTeam: buildTeamData(awayCompetitor, false),
         odds: parseOdds()
@@ -808,19 +805,10 @@ const getGameWinner = (game) => {
 };
 
 // Get detailed game info including box scores and player stats
-const getGameDetails = async (gameId, { cacheTtl = 2 * 60 * 1000 } = {}) => {
+const getGameDetails = async (gameId, { cacheTtl = 2 * 60 * 1000, final = false, live = false } = {}) => {
+  const url = `${API_BASE}/summary?event=${encodeURIComponent(gameId)}`;
   try {
-    const url = `${API_BASE}/summary?event=${gameId}`;
-    // console.log(`Fetching game details for ${gameId}...`);
-    const data = await fetchWithCache(url, cacheTtl);
-
-    if (!data) {
-      // console.log('No data returned for game details');
-      return null;
-    }
-
-    // console.log('API response keys:', Object.keys(data));
-    
+    const data = await fetchGameSummary(url, gameId, cacheTtl, { live, final });
     const boxscore = data.boxscore;
     const predictor = data.predictor;
     const pickcenter = data.pickcenter;
@@ -840,37 +828,24 @@ const getGameDetails = async (gameId, { cacheTtl = 2 * 60 * 1000 } = {}) => {
     // }
 
     // Parse team stats from boxscore
-    const parseTeamStats = (teamStats) => {
-      if (!teamStats) return null;
-      const stats = {};
-      teamStats.forEach(stat => {
-        stats[stat.name] = stat.displayValue;
-      });
-      return stats;
+    const parseTeamStats = side => {
+      const teams = boxscore?.teams || [];
+      const teamId = data.header.competitions[0].competitors?.find(c => c.homeAway === side)?.team?.id;
+      const team = teams.find(t => t.homeAway === side || (teamId && t.team?.id === teamId));
+      const legacy = teams.every(t => !t.homeAway) ? teams[side === 'home' ? 0 : 1] : null;
+      const stats = (team || legacy)?.statistics;
+      return stats?.length ? Object.fromEntries(stats.map(stat => [stat.name, stat.displayValue])) : null;
     };
 
     // Parse scoring plays
-    const parseScoringPlays = (drives) => {
-      if (!drives) return [];
-      
-      const scoringPlays = [];
-      drives.forEach(drive => {
-        if (drive.plays) {
-          drive.plays.forEach(play => {
-            if (play.scoringPlay) {
-              scoringPlays.push({
-                quarter: play.period?.number,
-                time: play.clock?.displayValue,
-                team: play.team?.abbreviation,
-                description: play.text,
-                awayScore: play.awayScore,
-                homeScore: play.homeScore
-              });
-            }
-          });
-        }
-      });
-      return scoringPlays;
+    const parseScoringPlays = () => {
+      const drives = [...(data.drives?.previous || []), data.drives?.current];
+      const plays = data.scoringPlays?.length ? data.scoringPlays :
+        drives.flatMap(drive => (drive?.plays || []).filter(play => play.scoringPlay));
+      return plays.map(play => ({
+        quarter: play.period?.number, time: play.clock?.displayValue, team: play.team?.abbreviation,
+        description: play.text, awayScore: play.awayScore, homeScore: play.homeScore
+      }));
     };
 
     // Get betting info from pickcenter
@@ -1053,14 +1028,12 @@ const getGameDetails = async (gameId, { cacheTtl = 2 * 60 * 1000 } = {}) => {
 
     const result = {
       gameId,
-      teamStats: {
-        home: parseTeamStats((boxscore?.teams?.find(t => t.homeAway === 'home') || boxscore?.teams?.[0])?.statistics),
-        away: parseTeamStats((boxscore?.teams?.find(t => t.homeAway === 'away') || boxscore?.teams?.[1])?.statistics)
-      },
+      teamStats: { home: parseTeamStats('home'), away: parseTeamStats('away') },
       leaders: parseLeadersFromBoxscore(),
       betting: parseBettingInfo(),
       winProbability: parseWinProbability(),
-      scoringPlays: parseScoringPlays(data.drives?.previous),
+      scoringPlays: parseScoringPlays(),
+      linescores: periodScores(data.header.competitions[0].competitors),
       seasonAverages: parseBoxscoreSeasonStats(boxscore),
       lastFiveGames: parseLastFiveGames(data),
       playerStats: parsePlayerStatsFromBoxscore()
@@ -1069,124 +1042,58 @@ const getGameDetails = async (gameId, { cacheTtl = 2 * 60 * 1000 } = {}) => {
     // console.log(`Game ${gameId} details loaded, leaders count: ${result.leaders.length}`);
     return result;
   } catch (error) {
-    console.error('Get game details error:', error);
-    return null;
+    if (error.status === 404) return null;
+    throw error;
   }
 };
 
-// Get injuries for a specific team
-const getTeamInjuries = async (teamId) => {
-  try {
-    // Use the core API for injuries - different from main API_BASE
-    const url = `https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/teams/${teamId}/injuries`;
-    // console.log(`Fetching injuries for team ${teamId}...`);
-    const data = await fetchWithCache(url, 30 * 60 * 1000); // 30 min cache for injuries
+// A team can have a confirmed empty report, a partial report, or an unavailable feed.
+async function readTeamInjuryReport(teamId) {
+  const ttl = 30 * 60 * 1000;
+  const url = `https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/teams/${teamId}/injuries?limit=100`;
+  const data = await fetchWithCache(url, ttl, d => Array.isArray(d?.items) || Array.isArray(d?.injuries));
+  const entries = data.items || data.injuries;
+  const results = await Promise.allSettled(entries.map(async entry => {
+    const injury = entry.$ref ? await fetchWithCache(entry.$ref.replace('http://', 'https://'), ttl,
+      d => !!d?.athlete && !!d?.status) : entry;
+    const athlete = injury.athlete?.$ref && !injury.athlete.displayName
+      ? await fetchWithCache(injury.athlete.$ref.replace('http://', 'https://'), 2 * ttl, d => !!(d?.displayName || d?.fullName))
+      : injury.athlete;
+    const name = athlete?.displayName || athlete?.fullName;
+    const status = injury.status?.type || injury.status;
+    if (!name || typeof status !== 'string') throw new Error('Incomplete injury record');
+    return {
+      player: { id: athlete.id, name, position: athlete.position?.abbreviation || athlete.position?.name,
+        jersey: athlete.jersey, headshot: athlete.headshot?.href },
+      status, type: injury.type?.description || injury.description,
+      details: injury.details?.detail || injury.longComment, date: injury.date
+    };
+  }));
+  const injuries = results.filter(result => result.status === 'fulfilled').map(result => result.value);
+  return { injuries, incomplete: injuries.length !== results.length || Number(data.count) > entries.length };
+}
 
-    // The core API returns items array with $ref links
-    let injuries = [];
-    
-    if (data.items && Array.isArray(data.items)) {
-      // Fetch up to 30 injuries per team to get a good sample
-      const injuryPromises = data.items.slice(0, 30).map(async (item) => {
-        if (item.$ref) {
-          try {
-            // Convert http to https
-            const refUrl = item.$ref.replace('http://', 'https://');
-            const injuryData = await fetchWithCache(refUrl, 30 * 60 * 1000);
-            
-            // If athlete is also a $ref, fetch it
-            if (injuryData.athlete?.$ref) {
-              try {
-                const athleteUrl = injuryData.athlete.$ref.replace('http://', 'https://');
-                const athleteData = await fetchWithCache(athleteUrl, 60 * 60 * 1000);
-                injuryData.athlete = athleteData;
-              } catch (e) {
-                // console.log('Could not fetch athlete ref:', e.message);
-              }
-            }
-            
-            return injuryData;
-          } catch (e) {
-            // console.log('Could not fetch injury ref:', e.message);
-            return null;
-          }
-        }
-        return item;
-      });
-      injuries = (await Promise.all(injuryPromises)).filter(Boolean);
-    } else if (data.injuries) {
-      injuries = data.injuries;
+async function getTeamInjuries(teamId) {
+  const report = await readTeamInjuryReport(teamId);
+  if (report.incomplete) throw new Error('Incomplete injury report');
+  return report.injuries;
+}
+
+async function getInjuriesForTeams(teamIds) {
+  const ids = [...new Set(teamIds.map(String))];
+  const results = await Promise.allSettled(ids.map(readTeamInjuryReport));
+  const reports = {};
+  const unavailableTeamIds = [];
+  for (const [index, result] of results.entries()) {
+    const id = ids[index];
+    if (result.status === 'fulfilled' && (!result.value.incomplete || result.value.injuries.length)) {
+      reports[id] = result.value.injuries;
     }
-    
-    if (injuries.length === 0) {
-      // console.log(`No injury data for team ${teamId}`);
-      return [];
-    }
-
-    // console.log(`Found ${injuries.length} raw injuries for team ${teamId}`);
-    
-    // Log all unique statuses for debugging - commented out
-    // const uniqueStatuses = [...new Set(injuries.map(i => i.status?.type || i.status || 'unknown'))];
-    // console.log(`Unique statuses for team ${teamId}:`, uniqueStatuses);
-    
-    // Log first injury structure for debugging - commented out
-    // if (injuries[0]) {
-    //   console.log(`Sample injury structure:`, JSON.stringify({
-    //     status: injuries[0].status,
-    //     athlete: injuries[0].athlete ? {
-    //       displayName: injuries[0].athlete.displayName,
-    //       fullName: injuries[0].athlete.fullName,
-    //       position: injuries[0].athlete.position
-    //     } : 'no athlete'
-    //   }));
-    // }
-    
-    const mapped = injuries.map(injury => {
-      // Handle both direct data and nested athlete refs
-      const athlete = injury.athlete || {};
-      const result = {
-        player: {
-          id: athlete.id,
-          name: athlete.displayName || athlete.fullName,
-          position: athlete.position?.abbreviation || athlete.position?.name,
-          jersey: athlete.jersey,
-          headshot: athlete.headshot?.href
-        },
-        status: injury.status?.type || injury.status, // status might be an object with type
-        type: injury.type?.description || injury.description,
-        details: injury.details?.detail || injury.longComment,
-        date: injury.date
-      };
-      return result;
-    }).filter(i => i.player.name && i.status);
-    
-    // console.log(`Returning ${mapped.length} processed injuries for team ${teamId}`);
-    // if (mapped[0]) {
-    //   console.log('Sample processed injury:', JSON.stringify(mapped[0]));
-    // }
-    
-    return mapped;
-  } catch (error) {
-    console.error(`Get injuries error for team ${teamId}:`, error.message);
-    return [];
+    if (result.status === 'rejected' || result.value.incomplete) unavailableTeamIds.push(id);
   }
-};
-
-// Get injuries for multiple teams (for a week's games)
-const getInjuriesForTeams = async (teamIds) => {
-  try {
-    const injuriesPromises = teamIds.map(async (teamId) => {
-      const injuries = await getTeamInjuries(teamId);
-      return [String(teamId), injuries];
-    });
-    
-    const results = await Promise.all(injuriesPromises);
-    return Object.fromEntries(results);
-  } catch (error) {
-    console.error('Get injuries for teams error:', error);
-    return {};
-  }
-};
+  if (!Object.keys(reports).length) throw new Error('Injury reports temporarily unavailable');
+  return unavailableTeamIds.length ? { ...reports, unavailableTeamIds } : reports;
+}
 
 // Get comprehensive team info (news, stats, roster, upcoming games)
 
@@ -1195,17 +1102,17 @@ const getTeamInfo = async (teamId) => {
     // console.log('Fetching comprehensive team info for:', teamId);
     
     // Get current season first
-    const season = await getCurrentSeasonYear();
+    const season = await getCurrentSeasonYear().catch(() => null);
     // console.log('Using season:', season);
     
     // Fetch all data in parallel (including league rankings, season results, and injuries)
     const [teamData, scheduleData, statsData, rosterData, leagueRankings, seasonResults, injuriesData] = await Promise.all([
-      fetchWithCache(`${API_BASE}/teams/${teamId}`, 30 * 60 * 1000).catch(e => { /* console.log('Team fetch error:', e.message); */ return null; }),
-      fetchWithCache(`${API_BASE}/teams/${teamId}/schedule?season=${season}&seasontype=2`, 15 * 60 * 1000).catch(e => { /* console.log('Schedule fetch error:', e.message); */ return null; }),
-      fetchWithCache(`${API_BASE}/teams/${teamId}/statistics?season=${season}`, 30 * 60 * 1000).catch(e => { /* console.log('Stats fetch error:', e.message); */ return null; }),
+      fetchWithCache(`${API_BASE}/teams/${teamId}`, 30 * 60 * 1000, d => String(d?.team?.id) === String(teamId)).catch(error => { if (error.status === 404) throw error; return null; }),
+      season && fetchWithCache(`${API_BASE}/teams/${teamId}/schedule?season=${season}&seasontype=2`, 15 * 60 * 1000, d => Array.isArray(d?.events)).catch(() => null),
+      season && fetchWithCache(`${API_BASE}/teams/${teamId}/statistics?season=${season}`, 30 * 60 * 1000, d => Array.isArray(statCategories(d))).catch(() => null),
       fetchWithCache(`${API_BASE}/teams/${teamId}/roster`, 60 * 60 * 1000).catch(e => { /* console.log('Roster fetch error:', e.message); */ return null; }),
-      getLeagueRankings().catch(e => { /* console.log('League rankings error:', e.message); */ return null; }),
-      getTeamSeasonResults(teamId, season).catch(e => { /* console.log('Season results error:', e.message); */ return []; }),
+      season && getLeagueRankings().catch(e => { /* console.log('League rankings error:', e.message); */ return null; }),
+      season && getTeamSeasonResults(teamId, season).catch(e => { /* console.log('Season results error:', e.message); */ return []; }),
       getTeamInjuries(teamId).catch(e => { /* console.log('Injuries fetch error:', e.message); */ return []; })
     ]);
     
@@ -1213,11 +1120,11 @@ const getTeamInfo = async (teamId) => {
     const injuryMap = new Map();
     if (injuriesData && Array.isArray(injuriesData)) {
       injuriesData.forEach(injury => {
-        const name = (injury.athlete?.displayName || injury.athlete?.fullName || '').toLowerCase();
+        const name = (injury.player?.name || '').toLowerCase();
         if (name) {
           injuryMap.set(name, {
             status: injury.status?.type || injury.status || 'Unknown',
-            description: injury.status?.description || injury.description || ''
+            description: injury.type || injury.details || ''
           });
         }
       });
@@ -1265,7 +1172,7 @@ const getTeamInfo = async (teamId) => {
 
     // Parse team statistics with league-wide rankings
     const parseTeamStats = () => {
-      const categories = statsData?.results?.stats?.categories || [];
+      const categories = statCategories(statsData) || [];
       const stats = {};
       
       categories.forEach(cat => {
@@ -1290,8 +1197,7 @@ const getTeamInfo = async (teamId) => {
       };
       
       // Calculate games played from record for per-game stats
-      const gamesPlayed = overallRecord ? 
-        overallRecord.split('-').reduce((sum, n) => sum + parseInt(n) || 0, 0) : 16;
+      const gamesPlayed = overallRecord?.split('-').reduce((sum, n) => sum + Number(n), 0);
       
       // Calculate PPG and Opp PPG using seasonResults (same source as Schedule page)
       let totalPointsFor = 0;
@@ -1317,18 +1223,18 @@ const getTeamInfo = async (teamId) => {
         passing: {
           yardsPerGame: stats.netPassingYardsPerGame || stats.passingYardsPerGame,
           touchdowns: stats.passingTouchdowns,
-          touchdownsPerGame: stats.passingTouchdowns ? {
+          touchdownsPerGame: gamesPlayed > 0 && stats.passingTouchdowns ? {
             displayValue: (stats.passingTouchdowns.value / gamesPlayed).toFixed(1),
             rank: stats.passingTouchdowns.rank
           } : null
         },
         rushing: {
-          yardsPerGame: stats.rushingYards ? {
+          yardsPerGame: gamesPlayed > 0 && stats.rushingYards ? {
             displayValue: (stats.rushingYards.value / gamesPlayed).toFixed(1),
             rank: stats.rushingYards.rank
           } : null,
           touchdowns: stats.rushingTouchdowns,
-          touchdownsPerGame: stats.rushingTouchdowns ? {
+          touchdownsPerGame: gamesPlayed > 0 && stats.rushingTouchdowns ? {
             displayValue: (stats.rushingTouchdowns.value / gamesPlayed).toFixed(1),
             rank: stats.rushingTouchdowns.rank
           } : null,
@@ -1736,9 +1642,12 @@ const getTeamInfo = async (teamId) => {
     
     // Fetch news with team filter
     let news = [];
+    const unavailableSections = [];
+    if (!statsData) unavailableSections.push('stats');
+    if (!scheduleData) unavailableSections.push('schedule');
     try {
       const newsUrl = `https://site.api.espn.com/apis/site/v2/sports/football/nfl/news?limit=10&team=${teamId}`;
-      const newsData = await fetchWithCache(newsUrl, 10 * 60 * 1000);
+      const newsData = await fetchWithCache(newsUrl, 10 * 60 * 1000, d => Array.isArray(d?.articles));
       
       const articles = newsData?.articles || [];
       
@@ -1753,13 +1662,16 @@ const getTeamInfo = async (teamId) => {
         premium: article.premium || false
       })).filter(a => a.headline);
     } catch (e) {
-      // console.log('News fetch failed:', e.message);
+      unavailableSections.push('news');
     }
+
+    if (!teamData && unavailableSections.length === 3) throw new Error('Team feeds unavailable');
 
     // Get top players with their stats (async)
     const topPlayers = await parseTopPlayers();
 
     const result = {
+      unavailableSections,
       team: { ...teamInfo, streak },
       news,
       stats: parseTeamStats(),
@@ -1770,8 +1682,8 @@ const getTeamInfo = async (teamId) => {
     // console.log('=== End Team Info Debug ===');
     return result;
   } catch (error) {
-    console.error(`Get team info error for ${teamId}:`, error);
-    return null;
+    if (error.status === 404) return null;
+    throw error;
   }
 };
 

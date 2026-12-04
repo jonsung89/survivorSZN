@@ -47,8 +47,47 @@ async function fetchDetails(url) {
   }
 }
 
-function fetchWithCache(url, ttl = CACHE_TTL) {
-  return cachedRequest(url, ttl, () => fetchDetails(url));
+function statCategories(data) {
+  return data?.results?.stats?.categories || data?.statistics?.categories || data?.results?.statistics?.categories;
+}
+
+function fetchWithCache(url, ttl = CACHE_TTL, valid) {
+  if (!valid) return cachedRequest(url, ttl, () => fetchDetails(url));
+  return cachedRequest('validated:' + url, ttl, async () => {
+    const data = await fetchDetails(url);
+    if (!valid(data)) throw new Error('Incomplete ESPN response');
+    return data;
+  });
+}
+
+// A scoreboard can go final before the summary on one of ESPN's origins.
+function fetchGameSummary(url, gameId, ttl, { live, final }) {
+  const league = new URL(url).pathname.split('/').at(-2);
+  const phase = final ? 'final' : live ? 'live' : 'any';
+  return cachedRequest(`game-summary:${phase}:${url}`, ttl, async () => {
+    let missing = 0;
+    for (const source of [url, url.replace('://site.api.', '://site.web.api.')]) {
+      try {
+        const data = await fetchDetails(source);
+        const competition = data?.header?.competitions?.[0];
+        if (!competition || String(data.header.id) !== String(gameId)) throw new Error('Unexpected game summary');
+        if (data.header.league?.slug && data.header.league.slug !== league) {
+          throw Object.assign(new Error('Game belongs to a different league'), { status: 404 });
+        }
+        const status = competition.status?.type;
+        if (!status?.state && !status?.name) throw new Error('Missing game status');
+        const completed = status.completed || status.state === 'post';
+        if ((final && !completed) || (live && !completed && status.state !== 'in')) {
+          throw new Error('Game summary is behind the scoreboard');
+        }
+        return data;
+      } catch (error) {
+        if (error.status === 404 || error.status === 400) missing++;
+        console.warn('[ESPN summary] %s: %s', source, error.message);
+      }
+    }
+    throw Object.assign(new Error('Game summary unavailable'), { status: missing === 2 ? 404 : 503 });
+  });
 }
 
 // Retry the other ESPN origin on errors or suspicious dated scoreboards.
@@ -207,4 +246,4 @@ function parseLastFiveGames(summary, opponentRecords, opponentRanks) {
   return lastFiveGames;
 }
 
-module.exports = { parseLastFiveGames, readScheduleBoard, fetchWithCache, fetchScoreboard, datedScoreboardUrl, isOffseason, seasonHasEnded, clearCache, parseBoxscoreSeasonStats };
+module.exports = { statCategories, fetchGameSummary, parseLastFiveGames, readScheduleBoard, fetchWithCache, fetchScoreboard, datedScoreboardUrl, isOffseason, seasonHasEnded, clearCache, parseBoxscoreSeasonStats };

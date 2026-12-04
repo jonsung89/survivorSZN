@@ -65,7 +65,7 @@ router.get('/teams/:teamId/info', async (req, res) => {
     res.json(info);
   } catch (error) {
     console.error('Get team info error:', error);
-    res.status(500).json({ error: 'Failed to get team info' });
+    res.status(503).json({ error: 'Failed to get team info' });
   }
 });
 
@@ -195,9 +195,12 @@ router.get('/schedule', async (req, res) => {
 router.get('/game/:gameId', async (req, res) => {
   try {
     const { gameId } = req.params;
-    console.log('Fetching game details for:', gameId);
+    if (!/^\d{1,16}$/.test(gameId)) return res.status(400).json({ error: 'Invalid game ID' });
     
-    const details = await getGameDetails(gameId, req.query.live === '1' ? { cacheTtl: 6000 } : {});
+    const details = await getGameDetails(gameId, {
+      final: req.query.final === '1',
+      ...(req.query.live === '1' && { live: true, cacheTtl: 6000 })
+    });
     
     if (!details) {
       return res.status(404).json({ error: 'Game not found' });
@@ -206,7 +209,7 @@ router.get('/game/:gameId', async (req, res) => {
     res.json(details);
   } catch (error) {
     console.error('Get game details error:', error);
-    res.status(500).json({ error: 'Failed to get game details' });
+    res.status(503).json({ error: 'Game details temporarily unavailable' });
   }
 });
 
@@ -225,7 +228,7 @@ router.get('/injuries/:teamId', async (req, res) => {
     });
   } catch (error) {
     console.error('Get injuries error:', error);
-    res.status(500).json({ error: 'Failed to get injuries' });
+    res.status(503).json({ error: 'Failed to get injuries' });
   }
 });
 
@@ -246,7 +249,7 @@ router.get('/injuries', async (req, res) => {
     res.json(injuries);
   } catch (error) {
     console.error('Get injuries for teams error:', error);
-    res.status(500).json({ error: 'Failed to get injuries' });
+    res.status(503).json({ error: 'Failed to get injuries' });
   }
 });
 

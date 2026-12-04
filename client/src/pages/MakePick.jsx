@@ -1,3 +1,6 @@
+import useTeamInfo from '../hooks/useTeamInfo';
+import useInjuryReports from '../hooks/useInjuryReports';
+import DetailRetry from '../components/DetailRetry';
 import { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
 import { 
@@ -30,8 +33,8 @@ export default function MakePick() {
   const [reload, setReload] = useState(0);
   const [slotChoice, setSlotChoice] = useState(null);
   const [selectedTeam, setSelectedTeam] = useState(null);
-  const [injuries, setInjuries] = useState({});
-  const [teamInfoDialog, setTeamInfoDialog] = useState({ open: false, team: null, data: null, loading: false });
+  const { reports: injuries, unavailable, retry: retryInjuries } = useInjuryReports(available?.teams?.map(item => item.team.id) || []);
+  const [teamInfoDialog, setTeamInfoDialog] = useState({ open: false, team: null });
   const [showCoachMark, setShowCoachMark] = useState(false);
 
   // Load sport module based on league's sport
@@ -54,17 +57,7 @@ export default function MakePick() {
     localStorage.setItem('hasSeenTeamInfoTip', 'true');
   };
 
-  const openTeamInfo = async (team) => {
-    setTeamInfoDialog({ open: true, team, data: null, loading: true });
-    try {
-      const data = await nflAPI.getTeamInfo(team.id);
-      setTeamInfoDialog(prev => ({ ...prev, data, loading: false }));
-    } catch (error) {
-      console.error('Failed to load team info:', error);
-      setTeamInfoDialog(prev => ({ ...prev, loading: false }));
-    }
-  };
-
+  const openTeamInfo = team => setTeamInfoDialog({ open: true, team });
 
   useEffect(() => {
     loadInitialData();
@@ -78,7 +71,6 @@ export default function MakePick() {
       setAvailable(null);
       setSelectedTeam(null);
       setSlotChoice(null);
-      setInjuries({});
       setLoadError(false);
       try {
         const result = await picksAPI.getAvailableTeams(leagueId, selectedWeek);
@@ -87,11 +79,7 @@ export default function MakePick() {
         if (!Array.isArray(data.teams)) throw new Error('Schedule unavailable');
         setAvailable({ ...data, week: selectedWeek });
         setLoadingWeek(null);
-        const teamIds = data.teams.map(item => item.team.id);
-        if (teamIds.length) {
-          const info = await nflAPI.getInjuriesForTeams(teamIds).catch(() => ({}));
-          if (!cancelled) setInjuries(info || {});
-        }
+
       } catch {
         if (!cancelled) { setLoadError(true); setLoadingWeek(null); }
       }
@@ -402,6 +390,8 @@ export default function MakePick() {
               selectedTeam={selectedTeam ?? currentPick?.teamId}
               onSelectTeam={handleSelectTeam}
               injuries={injuries}
+              unavailable={unavailable}
+              retryInjuries={retryInjuries}
               onTeamInfo={openTeamInfo}
             />
           ))}
@@ -444,9 +434,7 @@ export default function MakePick() {
       {teamInfoDialog.open && (
         <TeamInfoDialog 
           team={teamInfoDialog.team}
-          data={teamInfoDialog.data}
-          loading={teamInfoDialog.loading}
-          onClose={() => setTeamInfoDialog({ open: false, team: null, data: null, loading: false })}
+          onClose={() => setTeamInfoDialog({ open: false, team: null })}
         />
       )}
     </div>
@@ -454,7 +442,8 @@ export default function MakePick() {
 }
 
 // Team Info Dialog Component
-function TeamInfoDialog({ team, data, loading, onClose }) {
+function TeamInfoDialog({ team, onClose }) {
+  const { data, loading, unavailable, hasContent, retry } = useTeamInfo('nfl', team?.id);
   const tl = useThemedLogo();
   const [activeTab, setActiveTab] = useState('stats');
   
@@ -550,11 +539,14 @@ function TeamInfoDialog({ team, data, loading, onClose }) {
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto p-4">
+          {unavailable(activeTab) && <DetailRetry onRetry={retry}>
+            {data ? `Team ${activeTab} could not be updated.` : 'Team details are temporarily unavailable.'}
+          </DetailRetry>}
           {loading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="w-8 h-8 text-fg/30 animate-spin" />
             </div>
-          ) : (
+          ) : hasContent(activeTab) && (
             <>
               {/* News Tab */}
               {activeTab === 'news' && (
@@ -997,7 +989,7 @@ function TeamInfoDialog({ team, data, loading, onClose }) {
   );
 }
 
-function GameCard({ game, selectedTeam, onSelectTeam, injuries, onTeamInfo }) {
+function GameCard({ game, selectedTeam, onSelectTeam, injuries, unavailable, retryInjuries, onTeamInfo }) {
   const [isExpanded, setIsExpanded] = useState(false);
   const gameDate = new Date(game.date);
   const away = game.awayTeam;
@@ -1090,6 +1082,9 @@ function GameCard({ game, selectedTeam, onSelectTeam, injuries, onTeamInfo }) {
           away={away} 
           home={home} 
           odds={odds}
+          awayUnavailable={unavailable.includes(String(away?.id))}
+          homeUnavailable={unavailable.includes(String(home?.id))}
+          retryInjuries={retryInjuries}
           awayInjuries={awayInjuries}
           homeInjuries={homeInjuries}
         />
@@ -1099,7 +1094,7 @@ function GameCard({ game, selectedTeam, onSelectTeam, injuries, onTeamInfo }) {
 }
 
 // Expanded game details section
-function ExpandedGameDetails({ away, home, odds, awayInjuries, homeInjuries }) {
+function ExpandedGameDetails({ away, home, odds, awayInjuries, homeInjuries, awayUnavailable, homeUnavailable, retryInjuries }) {
   const tl = useThemedLogo();
   const tc = useThemedColor();
   const [showAllAwayInjuries, setShowAllAwayInjuries] = useState(false);
@@ -1264,7 +1259,7 @@ function ExpandedGameDetails({ away, home, odds, awayInjuries, homeInjuries }) {
       </div>
       
       {/* Injuries */}
-      {(awayInjuries?.length > 0 || homeInjuries?.length > 0) && (
+      {(awayUnavailable || homeUnavailable || awayInjuries?.length > 0 || homeInjuries?.length > 0) && (
         <div>
           <h4 className="text-sm font-medium text-fg/40 uppercase tracking-wide mb-2">Injuries</h4>
           <div className="grid grid-cols-2 gap-3">
@@ -1273,14 +1268,16 @@ function ExpandedGameDetails({ away, home, odds, awayInjuries, homeInjuries }) {
                 {away?.logo && <img src={tl(away.logo)} alt="" className="w-5 h-5" />}
                 <span className="text-sm text-fg/50">{away?.abbreviation}</span>
               </div>
-              <InjuryList injuries={awayInjuries || []} />
+              {awayUnavailable && <DetailRetry onRetry={retryInjuries}>Injury report unavailable.</DetailRetry>}
+              {(!awayUnavailable || awayInjuries?.length > 0) && <InjuryList injuries={awayInjuries || []} />}
             </div>
             <div>
               <div className="flex items-center gap-2 mb-1.5">
                 {home?.logo && <img src={tl(home.logo)} alt="" className="w-5 h-5" />}
                 <span className="text-sm text-fg/50">{home?.abbreviation}</span>
               </div>
-              <InjuryList injuries={homeInjuries || []} />
+              {homeUnavailable && <DetailRetry onRetry={retryInjuries}>Injury report unavailable.</DetailRetry>}
+              {(!homeUnavailable || homeInjuries?.length > 0) && <InjuryList injuries={homeInjuries || []} />}
             </div>
           </div>
         </div>

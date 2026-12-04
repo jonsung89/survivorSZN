@@ -1,3 +1,4 @@
+const { periodScores } = require('./game-summary');
 // NCAAB (Men's College Basketball) Data Service - ESPN API Integration
 const createDailySportService = require('./daily-sport');
 const { parseBoxscoreSeasonStats } = require('./espn');
@@ -22,7 +23,7 @@ function parseNCAABGameDetails(data, { compact = false } = {}) {
   });
 
   // --- Linescores ---
-  const linescores = parseLinescores(header);
+  const linescores = periodScores(header?.competitions?.[0]?.competitors, 'ncaab');
 
   // --- Scoring Plays ---
   const scoringPlays = data.scoringPlays || null;
@@ -215,39 +216,6 @@ function parseLeaders(boxscore) {
   });
 
   return leaders;
-}
-
-/**
- * Parse linescores from header data.
- * NCAAB uses 2 halves + overtime periods (unlike NBA's 4 quarters).
- * The linescores array will have 2 entries for regulation, plus one per OT.
- */
-function parseLinescores(header) {
-  if (!header?.competitions?.[0]?.competitors) return null;
-
-  const competitors = header.competitions[0].competitors;
-  const home = competitors.find(c => c.homeAway === 'home');
-  const away = competitors.find(c => c.homeAway === 'away');
-
-  if (!home || !away) return null;
-
-  const extractScores = (competitor) => {
-    const scores = (competitor.linescores || []).map(ls => parseInt(ls.displayValue) || 0);
-    const total = parseInt(competitor.score) || scores.reduce((a, b) => a + b, 0);
-    return {
-      team: {
-        abbreviation: competitor.team?.abbreviation || '',
-        logo: competitor.team?.logo || ''
-      },
-      scores,
-      total
-    };
-  };
-
-  return {
-    home: extractScores(home),
-    away: extractScores(away)
-  };
 }
 
 /**

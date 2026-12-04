@@ -1,3 +1,4 @@
+import useInjuryReports from '../hooks/useInjuryReports';
 import TodaySchedule from './TodaySchedule';
 import NFLWeekNavigation, { FIRST_NFL_SCHEDULE_SEASON } from '../components/NFLWeekNavigation';
 import './SportSchedule.css';
@@ -17,6 +18,9 @@ import BrandLogo from '../components/BrandLogo';
 import TeamInfoDialog from '../components/TeamInfoDialog';
 import StatRankingDialog from '../components/StatRankingDialog';
 import BoxScore from '../components/BoxScore';
+import DetailRetry from '../components/DetailRetry';
+import useExpandedGameDetails from '../hooks/useExpandedGameDetails';
+import ScheduleGameDetails, { LineScore } from '../components/ScheduleGameDetails';
 import RecentOpponentRank from '../components/RecentOpponentRank';
 import { PLAYOFF_ROUNDS } from '../sports/nfl/constants';
 import { useThemedLogo, useThemedColor } from '../utils/logo';
@@ -292,9 +296,6 @@ function SportSchedule({ selectedSport }) {
   const [scheduleLoading, setScheduleLoading] = useState(false);
   const [weekCalendar, setWeekCalendar] = useState(null);
   const [expandedGame, setExpandedGame] = useState(null);
-  const [gameDetails, setGameDetails] = useState({});
-  const [gameInjuries, setGameInjuries] = useState({});
-  const [detailsLoading, setDetailsLoading] = useState(false);
   const [initialLoadDone, setInitialLoadDone] = useState(false);
   const [teamInfoDialog, setTeamInfoDialog] = useState({ open: false, team: null });
   const [statRankingDialog, setStatRankingDialog] = useState(null);
@@ -561,30 +562,20 @@ function SportSchedule({ selectedSport }) {
     setGamecastDebug(prev => ({ ...prev, socketEvents: [] }));
   }, [expandedGame]);
 
-  const expandedGameStatus = liveGames.find(g => g.id === expandedGame)?.status;
-
-  // Refetch game details when the expanded game's status changes (e.g. scheduled → live)
-  // This ensures stale cached details (from when the game was scheduled) get replaced
-  const prevExpandedStatusRef = useRef(null);
-  useEffect(() => {
-    if (!expandedGame || !expandedGameStatus) return;
-    const prev = prevExpandedStatusRef.current;
-    prevExpandedStatusRef.current = expandedGameStatus;
-    // Skip the initial mount (prev is null) — only react to actual status transitions
-    if (!prev || prev === expandedGameStatus) return;
-
-    const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
-    const fetchFn = sportTab?.scheduleType === 'daily'
-      ? () => scheduleAPI.getGameDetails(selectedSport, expandedGame, { live: isGameLive({ status: expandedGameStatus }) })
-      : () => nflAPI.getGameDetails(expandedGame, { live: isGameLive({ status: expandedGameStatus }) });
-
-    fetchFn().then(data => {
-      if (data) setGameDetails(prev => ({ ...prev, [expandedGame]: data }));
-    }).catch(() => {});
-  }, [expandedGame, expandedGameStatus, selectedSport]);
+  const selectedGame = liveGames.find(game => game.id === expandedGame) ||
+    (selectedSport === 'nfl' && (selectedSeasonType === 3 ? Object.values(playoffSchedule).flat() : schedule).find(game => game.id === expandedGame));
+  const expandedGameStatus = selectedGame?.status;
+  const phase = selectedGame && (isGamePast(selectedGame) ? 'final' : isGameLive(selectedGame) ? 'live' : 'upcoming');
+  const sharedFinal = selectedSport === 'nfl' && phase === 'final';
+  const { reports: injuriesData, unavailable: unavailableInjuries, retry: retryInjuries } = useInjuryReports(
+    selectedSport === 'nfl' && phase === 'upcoming' ? [selectedGame.awayTeam?.id, selectedGame.homeTeam?.id] : []
+  );
+  const gamecastOpen = detailTab === 'gamecast' || detailTab === 'shotchart';
+  const { data: details, error: detailsError, loading: detailsLoading, refresh: refreshDetails } =
+    useExpandedGameDetails(selectedSport, !sharedFinal && selectedGame?.id, phase, phase === 'live' && !gamecastOpen ? 30000 : 0);
 
   useEffect(() => {
-    if (!expandedGame) return;
+    if (!expandedGame || sharedFinal) return;
     if (detailTab !== 'gamecast' && detailTab !== 'shotchart') return;
 
     const game = liveGames.find(g => g.id === expandedGame);
@@ -602,10 +593,6 @@ function SportSchedule({ selectedSport }) {
       const FINAL_POLL_INTERVAL = 6000; // 6s between fetches
       let cancelled = false;
 
-      const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
-      const fetchFn = sportTab?.scheduleType === 'daily'
-        ? () => scheduleAPI.getGameDetails(selectedSport, expandedGame, { live: true })
-        : () => nflAPI.getGameDetails(expandedGame, { live: true });
 
       // Check if plays contain the end-of-game marker.
       // ESPN uses typeId 402 (type: "End Game") for the actual game-ending play,
@@ -630,17 +617,16 @@ function SportSchedule({ selectedSport }) {
         });
       };
 
+      const finishedAt = recentlyFinishedRef.current.get(expandedGame) || Date.now();
       const poll = () => {
         if (cancelled) return;
 
         // Fallback: stop if game is no longer in recently-finished grace period
-        const finishedAt = recentlyFinishedRef.current.get(expandedGame);
-        if (finishedAt && Date.now() - finishedAt > RECENTLY_FINISHED_MS) return;
+        if (Date.now() - finishedAt > RECENTLY_FINISHED_MS) return;
 
-        fetchFn().then(data => {
+        refreshDetails({ live: true }).then(data => {
           if (cancelled) return;
           if (data) {
-            setGameDetails(prev => ({ ...prev, [expandedGame]: data }));
             // Primary stop: we have the end-of-game play
             if (hasEndOfGamePlay(data.plays)) return;
           }
@@ -676,10 +662,6 @@ function SportSchedule({ selectedSport }) {
     // 5 seconds gives their play-by-play time to sync with the scoreboard.
     const SCORE_FETCH_DELAY = 5000;
 
-    const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
-    const fetchFn = sportTab?.scheduleType === 'daily'
-      ? () => scheduleAPI.getGameDetails(selectedSport, expandedGame, { live: true })
-      : () => nflAPI.getGameDetails(expandedGame, { live: true });
 
     /**
      * Fetch full game details and update state.
@@ -692,10 +674,8 @@ function SportSchedule({ selectedSport }) {
 
       lastGamecastFetchRef.current = Date.now();
 
-      fetchFn().then(data => {
-        if (data) {
-          setGameDetails(prev => ({ ...prev, [expandedGame]: data }));
-        }
+      refreshDetails({ live: true }).then(data => {
+        if (!data || expandedGameRef.current !== expandedGame) return;
 
         // Update debug info after fetch completes (preserve socketEvents & fetchEvents)
         const now = Date.now();
@@ -1056,7 +1036,7 @@ function SportSchedule({ selectedSport }) {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const needsRankings = expandedGame != null;
+  const needsRankings = expandedGame != null && !sharedFinal;
   // Rankings are displayed inside expanded game cards.
   useEffect(() => {
     if (!needsRankings) return;
@@ -1115,7 +1095,7 @@ function SportSchedule({ selectedSport }) {
     setExpandedGame(null);
   };
 
-  const toggleGameExpand = async (gameId, game = null) => {
+  const toggleGameExpand = (gameId, game = null) => {
     if (String(gameId) !== initialUrlParams.current.game || expandedGame === gameId) initialUrlParams.current.game = null;
     if (expandedGame === gameId) {
       const duration = expandedAtRef.current ? Math.round((Date.now() - expandedAtRef.current) / 1000) : 0;
@@ -1135,42 +1115,6 @@ function SportSchedule({ selectedSport }) {
       gameStatus: liveGame2?.status || 'unknown',
     });
     setExpandedGame(gameId);
-
-    // Fetch details if we don't have them, or refetch if game is live (details may be stale)
-    const liveGame = game || liveGames.find(g => g.id === gameId);
-    const gameLive = liveGame && isGameLive(liveGame);
-    const needsFetch = !gameDetails[gameId] || gameLive;
-    if (needsFetch) {
-      if (!gameDetails[gameId]) setDetailsLoading(true);
-      try {
-        const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
-        const details = sportTab?.scheduleType === 'daily'
-          ? await scheduleAPI.getGameDetails(selectedSport, gameId, { live: gameLive })
-          : await nflAPI.getGameDetails(gameId, { live: gameLive });
-        setGameDetails(prev => ({ ...prev, [gameId]: details }));
-      } catch (error) {
-        console.error('Failed to load game details:', error);
-        if (!gameDetails[gameId]) setGameDetails(prev => ({ ...prev, [gameId]: {} }));
-      }
-      setDetailsLoading(false);
-    }
-
-    // Injuries only for NFL
-    if (selectedSport === 'nfl' && !gameInjuries[gameId] && game) {
-      try {
-        const teamIds = [];
-        if (game.homeTeam?.id) teamIds.push(game.homeTeam.id);
-        if (game.awayTeam?.id) teamIds.push(game.awayTeam.id);
-
-        if (teamIds.length > 0) {
-          const injuries = await nflAPI.getInjuriesForTeams(teamIds);
-          setGameInjuries(prev => ({ ...prev, [gameId]: injuries }));
-        }
-      } catch (error) {
-        console.log('Could not fetch injuries:', error);
-        setGameInjuries(prev => ({ ...prev, [gameId]: {} }));
-      }
-    }
   };
 
   // Follow links from Today through the same expansion path as a game-card click.
@@ -1245,7 +1189,7 @@ function SportSchedule({ selectedSport }) {
 
   // Render expanded content for upcoming games
   const renderUpcomingGameDetails = (game) => {
-    const details = gameDetails[game.id];
+
     const odds = game.odds || details?.betting;
     
     return (
@@ -1357,13 +1301,13 @@ function SportSchedule({ selectedSport }) {
               const leagueRank = leagueRanksByStat[rKey]?.[String(team?.id)] || null;
               const fallbackRank = leagueRanksLoaded ? scoreboard[key]?.rank || null : null;
               // NFL embeds avgPointsFor/avgPointsAgainst directly on team object
-              if (source === 'game') return { label, value: team?.[key] || '-', rank: leagueRank || fallbackRank, statKey: rKey };
+              if (source === 'game') return { label, value: team?.[key] ?? '-', rank: leagueRank || fallbackRank, statKey: rKey };
               // Details-only stats (like opp PPG from boxscore)
-              if (source === 'details') return { label, value: detailStats[key]?.displayValue || '-', rank: leagueRank || fallbackRank, statKey: rKey };
+              if (source === 'details') return { label, value: detailStats[key]?.displayValue ?? '-', rank: leagueRank || fallbackRank, statKey: rKey };
               // Default: try scoreboard stats first, then detail stats
-              const val = scoreboard[key]?.displayValue || detailStats[key]?.displayValue;
+              const val = scoreboard[key]?.displayValue ?? detailStats[key]?.displayValue;
               const rank = leagueRank || fallbackRank;
-              return { label, value: val || '-', rank, statKey: rKey };
+              return { label, value: val ?? '-', rank, statKey: rKey };
             });
 
             return { stats, streak, lastTen };
@@ -1583,14 +1527,14 @@ function SportSchedule({ selectedSport }) {
                     {game.awayTeam?.logo && <img src={tl(game.awayTeam.logo)} alt="" className="w-4 h-4" />}
                     <span className="text-sm text-fg/50">{awayKey}</span>
                   </div>
-                  {awayFiltered.length > 0 ? <InjList injuries={awayFiltered} /> : <span className="text-sm text-fg/30">None reported</span>}
+                  {awayFiltered.length > 0 ? <InjList injuries={awayFiltered} /> : <span className="text-sm text-fg/30">{Array.isArray(details.injuries[awayKey]) ? 'None reported' : 'Not provided'}</span>}
                 </div>
                 <div>
                   <div className="flex items-center gap-2 mb-1.5">
                     {game.homeTeam?.logo && <img src={tl(game.homeTeam.logo)} alt="" className="w-4 h-4" />}
                     <span className="text-sm text-fg/50">{homeKey}</span>
                   </div>
-                  {homeFiltered.length > 0 ? <InjList injuries={homeFiltered} /> : <span className="text-sm text-fg/30">None reported</span>}
+                  {homeFiltered.length > 0 ? <InjList injuries={homeFiltered} /> : <span className="text-sm text-fg/30">{Array.isArray(details.injuries[homeKey]) ? 'None reported' : 'Not provided'}</span>}
                 </div>
               </div>
             </div>
@@ -1599,7 +1543,9 @@ function SportSchedule({ selectedSport }) {
 
         {/* NFL Injuries (from separate injury endpoint) */}
         {(() => {
-          const injuriesData = gameInjuries[game.id] || {};
+          if (selectedSport !== 'nfl') return null;
+          const awayUnavailable = unavailableInjuries.includes(String(game.awayTeam?.id));
+          const homeUnavailable = unavailableInjuries.includes(String(game.homeTeam?.id));
           
           // Position priority for sorting
           const positionPriority = ['QB', 'RB', 'WR', 'TE', 'LT', 'LG', 'C', 'RG', 'RT', 'OL', 'DE', 'DT', 'DL', 'LB', 'CB', 'S', 'DB', 'K', 'P'];
@@ -1629,7 +1575,7 @@ function SportSchedule({ selectedSport }) {
           const awayInjuries = getTeamInjuries(game.awayTeam?.id);
           const homeInjuries = getTeamInjuries(game.homeTeam?.id);
           
-          if (awayInjuries.length === 0 && homeInjuries.length === 0) return null;
+          if (!awayUnavailable && !homeUnavailable && awayInjuries.length === 0 && homeInjuries.length === 0) return null;
           
           const InjuryList = ({ injuries: injList, teamName }) => {
             const [expanded, setExpanded] = useState(false);
@@ -1671,8 +1617,9 @@ function SportSchedule({ selectedSport }) {
                     {game.awayTeam?.logo && <img src={tl(game.awayTeam.logo)} alt="" className="w-4 h-4" />}
                     <span className="text-sm text-fg/50">{game.awayTeam?.abbreviation}</span>
                   </div>
-                  {awayInjuries.length > 0 ? <InjuryList injuries={awayInjuries} /> : (
-                    <span className="text-sm text-fg/30">None</span>
+                  {awayUnavailable && <DetailRetry onRetry={retryInjuries}>Injury report unavailable.</DetailRetry>}
+                  {awayInjuries.length > 0 ? <InjuryList injuries={awayInjuries} /> : !awayUnavailable && (
+                    <span className="text-sm text-fg/30">None reported</span>
                   )}
                 </div>
                 {/* Home Team */}
@@ -1681,8 +1628,9 @@ function SportSchedule({ selectedSport }) {
                     {game.homeTeam?.logo && <img src={tl(game.homeTeam.logo)} alt="" className="w-4 h-4" />}
                     <span className="text-sm text-fg/50">{game.homeTeam?.abbreviation}</span>
                   </div>
-                  {homeInjuries.length > 0 ? <InjuryList injuries={homeInjuries} /> : (
-                    <span className="text-sm text-fg/30">None</span>
+                  {homeUnavailable && <DetailRetry onRetry={retryInjuries}>Injury report unavailable.</DetailRetry>}
+                  {homeInjuries.length > 0 ? <InjuryList injuries={homeInjuries} /> : !homeUnavailable && (
+                    <span className="text-sm text-fg/30">None reported</span>
                   )}
                 </div>
               </div>
@@ -1737,9 +1685,10 @@ function SportSchedule({ selectedSport }) {
 
   // Render expanded content for completed games
   const renderCompletedGameDetails = (game) => {
-    const details = gameDetails[game.id];
+
     
-    if (detailsLoading && expandedGame === game.id && !details) {
+    const lines = details?.linescores || game.linescores;
+    if (detailsLoading && !details && !lines) {
       return (
         <div className="mt-3 pt-3 border-t border-fg/10 flex justify-center py-4">
           <div className={`w-5 h-5 border-2 ${selectedSport === 'nfl' ? 'border-nfl-blue' : 'border-fg/30'} border-t-transparent rounded-full animate-spin`} />
@@ -1858,6 +1807,7 @@ function SportSchedule({ selectedSport }) {
 
         {/* Summary tab (default — original content) */}
         {(!isBasketball || detailTab === 'summary' || !hasPlays) && <>
+          {lines && <LineScore lines={lines} sport={selectedSport} game={{ ...game, away: game.awayTeam, home: game.homeTeam }} />}
         {/* Top Performers by Team */}
         {hasLeaders ? (
           <div className="space-y-2">
@@ -1967,7 +1917,7 @@ function SportSchedule({ selectedSport }) {
         )}
 
         {/* If no details at all */}
-        {!hasLeaders && !hasScoringPlays && !hasTeamStats && !hasPlayerStats && (
+        {details && !detailsError && !lines && !hasLeaders && !hasScoringPlays && !hasTeamStats && !hasPlayerStats && (
           <div className="text-center text-fg/40 text-sm py-2">
             No additional details available for this game
           </div>
@@ -2124,7 +2074,14 @@ function SportSchedule({ selectedSport }) {
         {renderProspectSection(game)}
         {isExpanded && <>
           {game.venue && <div className="schedule-game-venue"><MapPin size={14} aria-hidden="true" />{game.venue}</div>}
-          {showScores ? renderCompletedGameDetails(game) : renderUpcomingGameDetails(game)}
+          {detailsError && !sharedFinal && <DetailRetry onRetry={refreshDetails} />}
+          {selectedSport === 'nfl' && isPast ? (
+            <div className="mt-3 border-t border-fg/10 pt-3" onClick={event => event.stopPropagation()}>
+              <ScheduleGameDetails sport="nfl" game={{
+                ...game, away: game.awayTeam, home: game.homeTeam, state: 'final'
+              }} />
+            </div>
+          ) : showScores ? renderCompletedGameDetails(game) : renderUpcomingGameDetails(game)}
         </>}
       </div>
     );

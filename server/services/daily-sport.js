@@ -1,7 +1,8 @@
 // Daily Sport Factory - Creates a service for any date-based ESPN sport
 // All ESPN sports follow the same API patterns for scoreboard, teams, and summary endpoints
 
-const { parseLastFiveGames, fetchWithCache, fetchScoreboard, datedScoreboardUrl, isOffseason, seasonHasEnded } = require('./espn');
+const { periodScores } = require('./game-summary');
+const { statCategories, fetchGameSummary, parseLastFiveGames, fetchWithCache, fetchScoreboard, datedScoreboardUrl, isOffseason, seasonHasEnded } = require('./espn');
 
 const { getRecentOpponentRanks } = require('./recent-opponent-ranks');
 
@@ -281,6 +282,8 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
           period: competition?.status?.period || null,
           clock: competition?.status?.displayClock || null,
           completed: statusType?.completed || false,
+          seasonType: event.season?.type,
+          linescores: periodScores(competition?.competitors, sportName.toLowerCase()),
           homeTeam: buildTeamData(homeCompetitor),
           awayTeam: buildTeamData(awayCompetitor),
           broadcast: competition?.broadcasts?.[0]?.names?.[0] || '',
@@ -302,7 +305,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
    */
   const getTeams = async () => {
     try {
-      const data = await fetchWithCache(`${apiBase}/teams?limit=500`, TEAMS_CACHE_TTL);
+      const data = await fetchWithCache(`${apiBase}/teams?limit=500`, TEAMS_CACHE_TTL, d => Array.isArray(d?.sports?.[0]?.leagues?.[0]?.teams) && d.sports[0].leagues[0].teams.length > 0);
       const teams = data.sports?.[0]?.leagues?.[0]?.teams;
       if (!teams) {
         console.warn(`[${sportName}] No teams found in API response`);
@@ -333,14 +336,10 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
       const url = `${apiBase}/summary?event=${gameId}`;
       const ttl = options.cacheTtl || GAME_DETAILS_CACHE_TTL;
       console.log(`[${sportName}] Fetching game details for ${gameId} (ttl=${ttl}ms)`);
-      const data = await fetchWithCache(url, ttl);
-
-      if (!data) {
-        console.warn(`[${sportName}] No data returned for game ${gameId}`);
-        return null;
-      }
+      const data = await fetchGameSummary(url, gameId, ttl, options);
 
       const sportResult = parseGameDetails(data, options);
+      if (options.playsOnly) return sportResult;
 
       // --- Parse common data from ESPN summary (shared across all daily sports) ---
 
@@ -439,8 +438,8 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
         ...(injuries && { injuries })
       };
     } catch (error) {
-      console.error(`[${sportName}] getGameDetails error for ${gameId}:`, error.message);
-      return null;
+      if (error.status === 404) return null;
+      throw error;
     }
   };
 
@@ -450,10 +449,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
   const flattenStats = (statsData) => {
     const statsMap = {};
     // Handle various ESPN response shapes
-    const categories = statsData?.results?.stats?.categories
-      || statsData?.statistics?.categories
-      || statsData?.results?.statistics?.categories
-      || [];
+    const categories = statCategories(statsData) || [];
 
     categories.forEach(cat => {
       (cat.stats || []).forEach(stat => {
@@ -554,16 +550,21 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
    */
   const getTeamInfo = async (teamId) => {
     try {
-      const season = await getCurrentSeason();
-      const year = season.season;
+      const year = await getCurrentSeason().then(season => season.season).catch(() => null);
 
       // Fetch all data in parallel
       const [teamData, scheduleData, statsData, newsData] = await Promise.all([
-        fetchWithCache(`${apiBase}/teams/${teamId}`, 30 * 60 * 1000).catch(() => null),
-        fetchWithCache(`${apiBase}/teams/${teamId}/schedule?season=${year}`, 15 * 60 * 1000).catch(() => null),
-        fetchWithCache(`${apiBase}/teams/${teamId}/statistics?season=${year}`, 30 * 60 * 1000).catch(() => null),
-        fetchWithCache(`${apiBase}/news?limit=10&team=${teamId}`, 10 * 60 * 1000).catch(() => null)
+        fetchWithCache(`${apiBase}/teams/${teamId}`, 30 * 60 * 1000, d => String(d?.team?.id) === String(teamId)).catch(error => { if (error.status === 404) throw error; return null; }),
+        year && fetchWithCache(`${apiBase}/teams/${teamId}/schedule?season=${year}`, 15 * 60 * 1000, d => Array.isArray(d?.events)).catch(() => null),
+        year && fetchWithCache(`${apiBase}/teams/${teamId}/statistics?season=${year}`, 30 * 60 * 1000, d => Array.isArray(statCategories(d))).catch(() => null),
+        fetchWithCache(`${apiBase}/news?limit=10&team=${teamId}`, 10 * 60 * 1000, d => Array.isArray(d?.articles)).catch(() => null)
       ]);
+
+      if (!teamData && !scheduleData && !statsData && !newsData) throw new Error('Team feeds unavailable');
+      const unavailableSections = [];
+      if (!statsData) unavailableSections.push('stats');
+      if (!newsData) unavailableSections.push('news');
+      if (!scheduleData) unavailableSections.push('schedule');
 
       // Parse team details
       const team = teamData?.team || {};
@@ -638,6 +639,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
       }
 
       return {
+        unavailableSections,
         team: {
           id: team.id,
           name: team.displayName || team.name,
@@ -660,8 +662,8 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
         schedule
       };
     } catch (error) {
-      console.error(`[${sportName}] getTeamInfo error for ${teamId}:`, error);
-      return null;
+      if (error.status === 404) return null;
+      throw error;
     }
   };
 
@@ -681,7 +683,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
       const teams = await getTeams();
       if (!teams.length) throw new Error('Rankings team list unavailable');
       return Promise.all(teams.map(async team => {
-        const stats = await fetchWithCache(`${apiBase}/teams/${team.id}/statistics?season=${year}`, 30 * 60000);
+        const stats = await fetchWithCache(`${apiBase}/teams/${team.id}/statistics?season=${year}`, 30 * 60000, d => Array.isArray(statCategories(d)));
         return { team, statsMap: flattenStats(stats) };
       }));
     })();
@@ -755,39 +757,36 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
             entries.map(async (entry) => {
               const teamId = String(entry.team?.id || '');
               if (!teamId) return entry;
-              try {
-                const scheduleData = await fetchWithCache(
-                  `${apiBase}/teams/${teamId}/schedule?season=${year}`,
-                  30 * 60 * 1000
-                );
-                const events = scheduleData?.events || [];
-                let pointsAgainst = 0;
-                let gamesPlayed = 0;
+              const scheduleData = await fetchWithCache(
+                `${apiBase}/teams/${teamId}/schedule?season=${year}`,
+                30 * 60 * 1000, d => Array.isArray(d?.events)
+              );
+              const events = scheduleData?.events || [];
+              let pointsAgainst = 0;
+              let gamesPlayed = 0;
 
-                events.forEach((event) => {
-                  const comp = event?.competitions?.[0];
-                  if (!comp?.status?.type?.completed) return;
-                  const teamComp = comp.competitors?.find((c) => String(c.team?.id || c.id) === teamId);
-                  const oppComp = comp.competitors?.find((c) => String(c.team?.id || c.id) !== teamId);
-                  const oppScore = parseScore(oppComp);
-                  const teamScore = parseScore(teamComp);
-                  if (oppScore === null || teamScore === null) return;
-                  pointsAgainst += oppScore;
-                  gamesPlayed += 1;
-                });
+              events.forEach((event) => {
+                const comp = event?.competitions?.[0];
+                if (!comp?.status?.type?.completed) return;
+                const teamComp = comp.competitors?.find((c) => String(c.team?.id || c.id) === teamId);
+                const oppComp = comp.competitors?.find((c) => String(c.team?.id || c.id) !== teamId);
+                const oppScore = parseScore(oppComp);
+                const teamScore = parseScore(teamComp);
+                if (oppScore === null || teamScore === null) return;
+                pointsAgainst += oppScore;
+                gamesPlayed += 1;
+              });
 
-                if (gamesPlayed > 0) {
-                  const avg = pointsAgainst / gamesPlayed;
-                  entry.statsMap.avgPointsAgainst = {
-                    value: avg,
-                    displayValue: avg.toFixed(1),
-                    rank: null,
-                    rankDisplayValue: null
-                  };
-                }
-              } catch {
-                // Keep entry as-is if schedule fetch fails.
+              if (gamesPlayed > 0) {
+                const avg = pointsAgainst / gamesPlayed;
+                entry.statsMap.avgPointsAgainst = {
+                  value: avg,
+                  displayValue: avg.toFixed(1),
+                  rank: null,
+                  rankDisplayValue: null
+                };
               }
+
               return entry;
             })
           );
@@ -809,37 +808,34 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
             entries.map(async (entry) => {
               const teamId = String(entry.team?.id || '');
               if (!teamId) return entry;
-              try {
-                const scheduleData = await fetchWithCache(
-                  `${apiBase}/teams/${teamId}/schedule?season=${year}`,
-                  30 * 60 * 1000
-                );
-                const events = scheduleData?.events || [];
-                let totalErrors = 0;
-                let gamesPlayed = 0;
+              const scheduleData = await fetchWithCache(
+                `${apiBase}/teams/${teamId}/schedule?season=${year}`,
+                30 * 60 * 1000, d => Array.isArray(d?.events)
+              );
+              const events = scheduleData?.events || [];
+              let totalErrors = 0;
+              let gamesPlayed = 0;
 
-                events.forEach((event) => {
-                  const comp = event?.competitions?.[0];
-                  if (!comp?.status?.type?.completed) return;
-                  const teamComp = comp.competitors?.find((c) => String(c.team?.id || c.id) === teamId);
-                  const teamErrors = parseErrors(teamComp);
-                  if (teamErrors === null) return;
-                  totalErrors += teamErrors;
-                  gamesPlayed += 1;
-                });
+              events.forEach((event) => {
+                const comp = event?.competitions?.[0];
+                if (!comp?.status?.type?.completed) return;
+                const teamComp = comp.competitors?.find((c) => String(c.team?.id || c.id) === teamId);
+                const teamErrors = parseErrors(teamComp);
+                if (teamErrors === null) return;
+                totalErrors += teamErrors;
+                gamesPlayed += 1;
+              });
 
-                if (gamesPlayed > 0) {
-                  const avg = totalErrors / gamesPlayed;
-                  entry.statsMap.errors = {
-                    value: avg,
-                    displayValue: avg.toFixed(1),
-                    rank: null,
-                    rankDisplayValue: null
-                  };
-                }
-              } catch {
-                // Keep entry as-is if schedule fetch fails.
+              if (gamesPlayed > 0) {
+                const avg = totalErrors / gamesPlayed;
+                entry.statsMap.errors = {
+                  value: avg,
+                  displayValue: avg.toFixed(1),
+                  rank: null,
+                  rankDisplayValue: null
+                };
               }
+
               return entry;
             })
           );

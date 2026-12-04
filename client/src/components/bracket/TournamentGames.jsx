@@ -1,8 +1,11 @@
+import useExpandedGameDetails from '../../hooks/useExpandedGameDetails';
+import DetailRetry from '../DetailRetry';
+import { LineScore } from '../ScheduleGameDetails';
 import useDailySchedule from '../../hooks/useDailySchedule';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, X, ChevronDown, TrendingUp, TrendingDown, Minus, Target, Users, Info, Check } from 'lucide-react';
-import { scheduleAPI, trackingAPI } from '../../api';
+import { trackingAPI } from '../../api';
 import { useTheme } from '../../context/ThemeContext';
 import { useThemedLogo, useThemedColor } from '../../utils/logo';
 import useLiveScores from '../../hooks/useLiveScores';
@@ -44,7 +47,7 @@ function formatDateLabel(dateStr) {
   return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
-const isGamePast = (game) => game.status === 'STATUS_FINAL' || game.status === 'final';
+const isGamePast = (game) => game.completed === true || game.status === 'STATUS_FINAL' || game.status === 'final';
 
 const isGameLive = (game) => {
   return (
@@ -126,8 +129,6 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
   const [selectedDate, setSelectedDate] = useState(getLocalDateStr);
   const { games: dailySchedule, loading, error: scheduleError, retry } = useDailySchedule(SPORT, selectedDate);
   const [dialogGame, setDialogGame] = useState(null);
-  const [gameDetails, setGameDetails] = useState({});
-  const [detailsLoading, setDetailsLoading] = useState(false);
   const [detailTab, setDetailTab] = useState('summary');
   const [teamInfoDialog, setTeamInfoDialog] = useState({ open: false, team: null });
   const [statRankingDialog, setStatRankingDialog] = useState(null);
@@ -464,7 +465,7 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
     g.status === 'STATUS_END_PERIOD' || g.status === 'STATUS_FIRST_HALF' ||
     g.status === 'STATUS_SECOND_HALF' || g.status === 'in_progress'
   );
-  const { feedItems, isPolling: isFeedPolling } = useLiveGameFeed(SPORT, liveGames, {
+  const { feedItems, isPolling: isFeedPolling, delayed: feedDelayed } = useLiveGameFeed(SPORT, liveGames, {
     prospects,
     enabled: hasLiveGames,
   });
@@ -558,7 +559,11 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
   }, [dialogGame, liveGames]);
 
   // Open game dialog + fetch details
-  const openGameDialog = async (game) => {
+  const phase = currentDialogGame && (isGamePast(currentDialogGame) ? 'final' : isGameLive(currentDialogGame) ? 'live' : 'upcoming');
+  const { data: details, error: detailsError, loading: detailsLoading, refresh: refreshDetails } =
+    useExpandedGameDetails(SPORT, currentDialogGame?.id, phase, phase === 'live' ? 8000 : 0);
+
+  const openGameDialog = game => {
     trackingAPI.event('tournament_game_dialog_open', {
       gameId: game.id,
       matchup: `${game.awayTeam?.abbreviation || game.awayTeam?.shortName} vs ${game.homeTeam?.abbreviation || game.homeTeam?.shortName}`,
@@ -566,52 +571,7 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
     });
     setDialogGame(game);
     setDetailTab('summary');
-    const gameLive = isGameLive(game);
-    const needsFetch = !gameDetails[game.id] || gameLive;
-    if (needsFetch) {
-      setDetailsLoading(true);
-      try {
-        const details = await scheduleAPI.getGameDetails(SPORT, game.id, { live: gameLive });
-        setGameDetails(prev => ({ ...prev, [game.id]: details }));
-      } catch { /* ignore */ }
-      setDetailsLoading(false);
-    }
   };
-
-  // Poll for live game details when dialog is open
-  const gamecastPollRef = useRef(null);
-  useEffect(() => {
-    if (!currentDialogGame) return;
-    const isLive = isGameLive(currentDialogGame);
-    if (!isLive) {
-      if (gamecastPollRef.current) clearTimeout(gamecastPollRef.current);
-      return;
-    }
-
-    let cancelled = false;
-    const poll = async () => {
-      if (cancelled) return;
-      try {
-        const details = await scheduleAPI.getGameDetails(SPORT, currentDialogGame.id, { live: true });
-        if (!cancelled) {
-          setGameDetails(prev => ({ ...prev, [currentDialogGame.id]: details }));
-        }
-      } catch { /* ignore */ }
-      if (!cancelled) {
-        // Random interval 6-11 seconds for live games
-        const delay = 6000 + Math.random() * 5000;
-        gamecastPollRef.current = setTimeout(poll, delay);
-      }
-    };
-
-    // Start polling after initial delay
-    gamecastPollRef.current = setTimeout(poll, 6000);
-
-    return () => {
-      cancelled = true;
-      if (gamecastPollRef.current) clearTimeout(gamecastPollRef.current);
-    };
-  }, [currentDialogGame, detailTab]);
 
   const openTeamInfo = (team, e) => {
     e?.stopPropagation();
@@ -1027,6 +987,7 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
 
         {/* Expanded Content */}
         <div className="mt-3 pt-3 border-t border-fg/10">
+          {detailsError && <DetailRetry onRetry={refreshDetails} />}
           {(isPast || live) ? renderCompletedDetails(game) : renderUpcomingDetails(game)}
         </div>
       </div>
@@ -1035,7 +996,7 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
 
   // ── Upcoming game details ──
   const renderUpcomingDetails = (game) => {
-    const details = gameDetails[game.id];
+
     const odds = game.odds || details?.betting;
 
     return (
@@ -1182,7 +1143,7 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
           );
         })()}
 
-        {!gameDetails[game.id] && detailsLoading && (
+        {!details && detailsLoading && (
           <div className="flex justify-center py-4">
             <div className="w-5 h-5 border-2 border-fg/30 border-t-transparent rounded-full animate-spin" />
           </div>
@@ -1193,9 +1154,10 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
 
   // ── Completed/live game details ──
   const renderCompletedDetails = (game) => {
-    const details = gameDetails[game.id];
 
-    if (detailsLoading && !details) {
+
+    const lines = details?.linescores || game.linescores;
+    if (detailsLoading && !details && !lines) {
       return (
         <div className="flex justify-center py-4">
           <div className="w-5 h-5 border-2 border-fg/30 border-t-transparent rounded-full animate-spin" />
@@ -1311,6 +1273,7 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
 
         {/* Summary tab */}
         {(detailTab === 'summary' || !hasPlays) && <>
+          {lines && <LineScore lines={lines} sport={SPORT} game={{ ...game, away: game.awayTeam, home: game.homeTeam }} />}
           {/* Top Performers */}
           {hasLeaders && (() => {
             // Build prospect lookup by name for this game
@@ -1416,7 +1379,7 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
             </div>
           )}
 
-          {!hasLeaders && !details?.scoringPlays?.length && !hasTeamStats && !hasPlayerStats && (
+          {details && !detailsError && !lines && !hasLeaders && !details.scoringPlays?.length && !hasTeamStats && !hasPlayerStats && (
             <div className="text-center text-fg/40 text-base py-2">
               No additional details available for this game
             </div>
@@ -1516,10 +1479,11 @@ export default function TournamentGames({ tournamentData, season, leaderboard = 
       )}
 
       {/* Live Game Feed */}
-      {hasLiveGames && feedItems.length > 0 && (
+      {hasLiveGames && (feedItems.length > 0 || feedDelayed) && (
         <LiveGameFeed
           feedItems={feedItems}
           isPolling={isFeedPolling}
+          delayed={feedDelayed}
           maxHeight="420px"
           onGameClick={(gameId) => {
             const game = liveGames.find(g => String(g.id) === String(gameId));

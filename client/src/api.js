@@ -185,6 +185,13 @@ export const picksAPI = {
 };
 
 // NFL API
+async function readFeed(response) {
+  if (!response.ok) throw new Error('Feed temporarily unavailable');
+  const data = await response.json();
+  if (!data || typeof data !== 'object' || !Object.keys(data).length || data.error || data.success === false) throw new Error('Invalid feed response');
+  return data;
+}
+
 export const nflAPI = {
   getSeason: async () => {
     const res = await fetch(`${API_URL}/nfl/season`);
@@ -207,25 +214,26 @@ export const nflAPI = {
     return res.json();
   },
 
-  getGameDetails: async (gameId, { live = false, signal } = {}) => {
-    const res = await fetch(`${API_URL}/nfl/game/${gameId}${live ? '?live=1' : ''}`, { signal });
-    return res.json();
+  getGameDetails: async (gameId, { live = false, final = false, signal } = {}) => {
+    const query = final ? (live ? '?final=1&live=1' : '?final=1') : live ? '?live=1' : '';
+    const res = await fetch(`${API_URL}/nfl/game/${gameId}${query}`, { signal });
+    return readFeed(res);
   },
 
   getTeamInjuries: async (teamId) => {
     const res = await fetch(`${API_URL}/nfl/injuries/${teamId}`);
-    return res.json();
+    return readFeed(res);
   },
 
-  getInjuriesForTeams: async (teamIds) => {
-    const res = await fetch(`${API_URL}/nfl/injuries?teams=${teamIds.join(',')}`);
-    return res.json();
+  getInjuriesForTeams: async (teamIds, signal) => {
+    const res = await fetch(`${API_URL}/nfl/injuries?teams=${teamIds.join(',')}`, { signal });
+    return readFeed(res);
   },
 
   // Get comprehensive team info (news, stats, roster, schedule)
-  getTeamInfo: async (teamId) => {
-    const res = await fetch(`${API_URL}/nfl/teams/${teamId}/info`);
-    return res.json();
+  getTeamInfo: async (teamId, signal) => {
+    const res = await fetch(`${API_URL}/nfl/teams/${teamId}/info`, { signal });
+    return readFeed(res);
   },
 
   // Get team's game status for a specific week (scores, live info, recent plays)
@@ -267,18 +275,19 @@ export const scheduleAPI = {
     return res.json();
   },
 
-  getGameDetails: async (sport, gameId, { live, compact, signal } = {}) => {
+  getGameDetails: async (sport, gameId, { live, final, compact, signal } = {}) => {
     const params = new URLSearchParams();
     if (live) params.set('live', '1');
+    if (final) params.set('final', '1');
     if (compact) params.set('compact', '1');
     const query = params.size ? '?' + params : '';
     const res = await fetch(`${API_URL}/schedule/${sport}/game/${gameId}${query}`, { signal });
-    return res.json();
+    return readFeed(res);
   },
 
   getBatchPlays: async (sport, gameIds) => {
     const res = await fetch(`${API_URL}/schedule/${sport}/games/plays?ids=${gameIds.join(',')}`);
-    return res.json();
+    return readFeed(res);
   },
 
   getTeams: async (sport) => {
@@ -286,14 +295,14 @@ export const scheduleAPI = {
     return res.json();
   },
 
-  getTeamInfo: async (sport, teamId) => {
-    const res = await fetch(`${API_URL}/schedule/${sport}/team/${teamId}/info`);
-    return res.json();
+  getTeamInfo: async (sport, teamId, signal) => {
+    const res = await fetch(`${API_URL}/schedule/${sport}/team/${teamId}/info`, { signal });
+    return readFeed(res);
   },
 
-  getStatRankings: async (sport, statKey) => {
-    const res = await fetch(`${API_URL}/schedule/${sport}/rankings/${statKey}`);
-    return res.json();
+  getStatRankings: async (sport, statKey, signal) => {
+    const res = await fetch(`${API_URL}/schedule/${sport}/rankings/${statKey}`, { signal });
+    return readFeed(res);
   },
 };
 

@@ -33,12 +33,12 @@ export default function useLiveGameFeed(sport, games, options = {}) {
 
   const [feedItems, setFeedItems] = useState([]);
   const [isPolling, setIsPolling] = useState(false);
+  const [delayed, setDelayed] = useState(false);
 
   // Persistent refs
   const gameStatesRef = useRef(new Map()); // gameId → GameState
   const seenPlayIdsRef = useRef(new Set());
   const pollTimerRef = useRef(null);
-  const mountedRef = useRef(true);
 
   // Build prospect lookup map
   const prospectMap = useMemo(() => {
@@ -249,6 +249,9 @@ export default function useLiveGameFeed(sport, games, options = {}) {
       .join('|');
   }, [games]);
 
+  const processBatch = useRef(processBatchResponse);
+  useEffect(() => { processBatch.current = processBatchResponse; }, [processBatchResponse]);
+
   // Ref for the poll function so we can call it from the score-change effect
   const pollFnRef = useRef(null);
   const lastScorePollRef = useRef(0);
@@ -257,30 +260,35 @@ export default function useLiveGameFeed(sport, games, options = {}) {
   useEffect(() => {
     if (!shouldPoll || !sport) {
       setIsPolling(false);
+      setDelayed(false);
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
       pollFnRef.current = null;
       return;
     }
 
-    mountedRef.current = true;
     setIsPolling(true);
 
     let cancelled = false;
+    let pending = false;
 
     const poll = async () => {
-      if (cancelled) return;
-
-      try {
-        const idsToFetch = filterGameId ? [filterGameId] : liveGameIds;
-        if (idsToFetch.length === 0) return;
-
-        const data = await scheduleAPI.getBatchPlays(sport, idsToFetch);
-        if (!cancelled && mountedRef.current) {
-          processBatchResponse(data);
+      if (cancelled || pending) return;
+      pending = true;
+      const ids = filterGameId ? [filterGameId] : liveGameIds;
+      let incomplete = false;
+      // The batch API accepts at most 16 games per request.
+      for (let i = 0; i < ids.length && !cancelled; i += 16) {
+        try {
+          const data = await scheduleAPI.getBatchPlays(sport, ids.slice(i, i + 16));
+          if (cancelled) return;
+          processBatch.current(data);
+          if (data.unavailableGameIds?.length) incomplete = true;
+        } catch {
+          incomplete = true;
         }
-      } catch (err) {
-        // Silently ignore polling errors
       }
+      pending = false;
+      if (!cancelled) setDelayed(incomplete);
 
       if (!cancelled) {
         // Random interval 5-7 seconds
@@ -296,11 +304,10 @@ export default function useLiveGameFeed(sport, games, options = {}) {
 
     return () => {
       cancelled = true;
-      mountedRef.current = false;
       pollFnRef.current = null;
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
     };
-  }, [shouldPoll, sport, liveGameIds.join(','), filterGameId, processBatchResponse]);
+  }, [shouldPoll, sport, liveGameIds.join(','), filterGameId]);
 
   // Trigger an immediate poll when scores change (WebSocket pushes)
   useEffect(() => {
@@ -325,7 +332,7 @@ export default function useLiveGameFeed(sport, games, options = {}) {
     }
   }, [liveGameIds]);
 
-  return { feedItems, isPolling };
+  return { feedItems, isPolling, delayed };
 }
 
 // Re-export for use by other components

@@ -10,7 +10,7 @@ import { trackingAPI } from '../../api';
  *
  * Modular: can be used for all-games feed or filtered to a single game.
  */
-export default function LiveGameFeed({ feedItems = [], isPolling, maxHeight = '400px', onGameClick }) {
+export default function LiveGameFeed({ feedItems = [], isPolling, delayed, maxHeight = '400px', onGameClick }) {
   const { isDark } = useTheme();
   const tl = useCallback((url) => getThemedLogo(url, isDark), [isDark]);
   const feedRef = useRef(null);
@@ -61,7 +61,7 @@ export default function LiveGameFeed({ feedItems = [], isPolling, maxHeight = '4
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-2.5 border-b border-fg/10">
         <div className="flex items-center gap-2">
-          {isPolling && (
+          {isPolling && !delayed && (
             <span className="relative flex h-2.5 w-2.5">
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-500 opacity-75" />
               <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-red-500" />
@@ -69,6 +69,7 @@ export default function LiveGameFeed({ feedItems = [], isPolling, maxHeight = '4
           )}
           <span className="text-sm font-semibold text-fg tracking-wide uppercase">Live Feed</span>
           <span className="text-sm text-fg/60">{feedItems.length} plays</span>
+          {delayed && <span role="status" className="text-sm text-fg/60">Updates delayed</span>}
         </div>
       </div>
 
@@ -81,7 +82,7 @@ export default function LiveGameFeed({ feedItems = [], isPolling, maxHeight = '4
       >
         {feedItems.length === 0 ? (
           <div className="py-8 text-center text-fg/40 text-sm">
-            Waiting for plays...
+            {delayed ? 'Retrying the play-by-play feed…' : 'Waiting for plays...'}
           </div>
         ) : (
           <div className="divide-y divide-fg/5">

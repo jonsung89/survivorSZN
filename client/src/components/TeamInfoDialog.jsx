@@ -2,7 +2,9 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   X, ExternalLink, Newspaper, BarChart3, Calendar, Loader2
 } from 'lucide-react';
-import { nflAPI, scheduleAPI, trackingAPI } from '../api';
+import { trackingAPI } from '../api';
+import useTeamInfo from '../hooks/useTeamInfo';
+import DetailRetry from './DetailRetry';
 import { useThemedLogo } from '../utils/logo';
 
 /**
@@ -19,8 +21,7 @@ import { useThemedLogo } from '../utils/logo';
 export default function TeamInfoDialog({ team, sport = 'nfl', onClose, data: externalData, loading: externalLoading }) {
   const tl = useThemedLogo();
   const [activeTab, setActiveTab] = useState('stats');
-  const [data, setData] = useState(externalData || null);
-  const [loading, setLoading] = useState(externalLoading ?? !externalData);
+  const { data, loading, unavailable, hasContent, retry } = useTeamInfo(sport, team?.id, externalData, externalLoading);
   const contentRef = useRef(null);
 
   const isNFL = sport === 'nfl';
@@ -54,40 +55,6 @@ export default function TeamInfoDialog({ team, sport = 'nfl', onClose, data: ext
       }
     });
   }, [activeTab, data?.schedule]);
-
-  // Fetch data if not provided externally
-  useEffect(() => {
-    if (!externalData && team?.id) {
-      setLoading(true);
-      const fetchPromise = isNFL
-        ? nflAPI.getTeamInfo(team.id)
-        : scheduleAPI.getTeamInfo(sport, team.id);
-
-      fetchPromise
-        .then(fetchedData => {
-          setData(fetchedData);
-          setLoading(false);
-        })
-        .catch(error => {
-          console.error('Failed to load team info:', error);
-          setLoading(false);
-        });
-    }
-  }, [team?.id, sport, externalData]);
-
-  // Update data when external data changes
-  useEffect(() => {
-    if (externalData) {
-      setData(externalData);
-    }
-  }, [externalData]);
-
-  // Update loading when external loading changes
-  useEffect(() => {
-    if (externalLoading !== undefined) {
-      setLoading(externalLoading);
-    }
-  }, [externalLoading]);
 
   // Helper to get color class based on ranking (1-32)
   const getRankColor = (rankStr) => {
@@ -676,11 +643,14 @@ export default function TeamInfoDialog({ team, sport = 'nfl', onClose, data: ext
 
         {/* Content */}
         <div ref={contentRef} className="flex-1 overflow-y-auto p-4">
+          {unavailable(activeTab) && <DetailRetry onRetry={retry}>
+            {data ? `Team ${activeTab} could not be updated.` : 'Team details are temporarily unavailable.'}
+          </DetailRetry>}
           {loading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="w-8 h-8 text-fg/50 animate-spin" />
             </div>
-          ) : (
+          ) : hasContent(activeTab) && (
             <>
               {/* News Tab — same for all sports */}
               {activeTab === 'news' && (

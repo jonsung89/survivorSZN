@@ -27,13 +27,16 @@ export default function StatRankingDialog({ sport, statKey, statLabel, currentTe
   const [rankings, setRankings] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    trackingAPI.event('stat_ranking_dialog_open', { sport, statKey, statLabel });
+    const controller = new AbortController();
+    if (!attempt) trackingAPI.event('stat_ranking_dialog_open', { sport, statKey, statLabel });
     setLoading(true);
     setError(null);
-    scheduleAPI.getStatRankings(sport, statKey)
+    scheduleAPI.getStatRankings(sport, statKey, controller.signal)
       .then(data => {
+        if (controller.signal.aborted) return;
         if (data.success && data.rankings) {
           setRankings(data.rankings);
         } else {
@@ -42,11 +45,13 @@ export default function StatRankingDialog({ sport, statKey, statLabel, currentTe
         setLoading(false);
       })
       .catch(err => {
+        if (controller.signal.aborted) return;
         console.error('Failed to fetch rankings:', err);
         setError('Failed to load rankings');
         setLoading(false);
       });
-  }, [sport, statKey]);
+    return () => controller.abort();
+  }, [sport, statKey, attempt]);
 
   // Close on Escape key + lock body scroll while dialog is open
   useEffect(() => {
@@ -98,7 +103,8 @@ export default function StatRankingDialog({ sport, statKey, statLabel, currentTe
           ) : error ? (
             <div className="flex flex-col items-center justify-center py-16 gap-3">
               <AlertCircle className="w-8 h-8 text-fg/20" />
-              <span className="text-sm text-fg/40">{error}</span>
+              <span className="text-sm text-fg/60">{error}</span>
+              <button className="text-sm font-semibold underline" onClick={() => setAttempt(n => n + 1)}>Try again</button>
             </div>
           ) : rankings && rankings.length > 0 ? (
             <div>

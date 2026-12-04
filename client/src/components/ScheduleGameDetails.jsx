@@ -32,7 +32,7 @@ function useDetails(sport, gameId, state) {
       clearTimeout(timer);
       let refresh = live ? 30000 : state === 'upcoming' ? 5 * minute : null;
       try {
-        const options = { live, compact: true, signal: controller.signal };
+        const options = { live, final: state === 'final', compact: true, signal: controller.signal };
         const data = sport === 'nfl' ? await nflAPI.getGameDetails(gameId, options) : await scheduleAPI.getGameDetails(sport, gameId, options);
         if (!data || data.error || data.success === false) throw new Error('Game details unavailable');
         if (controller.signal.aborted) return;
@@ -117,7 +117,7 @@ function periodLabel(sport, number, seasonType) {
   return prefix + number;
 }
 
-function LineScore({ game, sport, lines }) {
+export function LineScore({ game, sport, lines }) {
   const count = Math.max(...sides.map(side => lines?.[side]?.scores?.length || 0));
   const columns = Array.from({ length: count }, (_, i) => periodLabel(sport, i + 1, game.seasonType));
   return (
@@ -319,7 +319,8 @@ export default function ScheduleGameDetails({ sport, game, delayed }) {
     if (values.some(present) && !stats.some(([name]) => name === label)) stats.push([label, ...values]);
   }
   const recordRows = preview ? seasonRows(game, data) : [];
-  const hasScores = sides.some(side => data?.linescores?.[side]?.scores?.length);
+  const lines = data?.linescores || game.linescores;
+  const hasScores = sides.some(side => lines?.[side]?.scores?.length);
   const odds = data?.betting || game.odds;
   const probabilities = probabilityValues(data?.winProbability);
   const history = preview ? teamHistory(game, data?.lastFiveGames) : [];
@@ -376,7 +377,7 @@ export default function ScheduleGameDetails({ sport, game, delayed }) {
         {id === 'matchup' && history.length > 0 && <RecentGames teams={history} />}
         {id === 'overview' && <div className="matchup-detail-columns">
           {hasScores && <div className="matchup-detail-stack">
-            <LineScore game={game} sport={sport} lines={data.linescores} />
+            <LineScore game={game} sport={sport} lines={lines} />
             {firstPerTeam.every(Boolean) && <section className="matchup-players-preview">
               <h4 className={heading}>Player leaders</h4>
               <ul className="divide-y divide-fg/10 border-t border-fg/10">
@@ -391,6 +392,9 @@ export default function ScheduleGameDetails({ sport, game, delayed }) {
         {id === 'scoring' && <Scoring sport={sport} game={game} plays={plays} />}
       </>}
     </div>)}
-    {!sections.length && data && <p className="text-fg/65">{preview || underway ? 'Game stats are unavailable.' : game.detail || 'Game details are unavailable.'}</p>}
+    {!sections.length && data && !error && <p className="text-fg/65">
+      {preview || underway ? 'Game stats are unavailable.' : game.detail || 'Game details are unavailable.'}{' '}
+      {underway && <button type="button" className="font-semibold underline" onClick={retry}>Try again</button>}
+    </p>}
   </div>;
 }

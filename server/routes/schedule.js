@@ -75,15 +75,16 @@ router.get('/ncaaf/week', async (req, res) => {
 // GET /api/schedule/:sport/game/:gameId
 // Returns detailed info for a specific game (flat, matching NFL API pattern)
 router.get('/:sport/game/:gameId', (req, res, next) => {
-  if (req.params.sport !== 'ncaaf') return resolveSport(req, res, next);
   if (!/^\d{1,16}$/.test(req.params.gameId)) return res.status(400).json({ error: 'Invalid game ID' });
+  if (req.params.sport !== 'ncaaf') return resolveSport(req, res, next);
   req.provider = getSport('ncaaf').provider;
   next();
 }, async (req, res) => {
   try {
     const { gameId } = req.params;
     // ?live=1 shortens cache to 6s for live game polling (Gamecast, Shot Chart)
-    const options = req.query.live === '1' ? { cacheTtl: 6000 } : {};
+    const options = req.query.live === '1' ? { live: true, cacheTtl: 6000 } : {};
+    if (req.query.final === '1') options.final = true;
     if (req.query.compact === '1') options.compact = true;
     const details = await req.provider.getGameDetails(gameId, options);
     if (!details) {
@@ -93,7 +94,7 @@ router.get('/:sport/game/:gameId', (req, res, next) => {
     res.json(details);
   } catch (error) {
     console.error(`Error getting ${req.params.sport} game ${req.params.gameId}:`, error.message);
-    res.status(req.params.sport === 'ncaaf' ? 503 : 500).json({ error: `Failed to get game details for ${req.params.sport}` });
+    res.status(503).json({ error: `Failed to get game details for ${req.params.sport}` });
   }
 });
 
@@ -145,7 +146,7 @@ router.get('/:sport/games/plays', async (req, res) => {
     }
 
     const results = await Promise.allSettled(
-      gameIds.map(id => req.provider.getGameDetails(id, { cacheTtl: 6000 }))
+      gameIds.map(id => req.provider.getGameDetails(id, { cacheTtl: 6000, live: true, playsOnly: true }))
     );
 
     const games = {};
@@ -163,7 +164,9 @@ router.get('/:sport/games/plays', async (req, res) => {
       }
     });
 
-    res.json({ success: true, games });
+    const unavailableGameIds = gameIds.filter((_, i) => results[i].status === 'rejected');
+    if (unavailableGameIds.length === gameIds.length) return res.status(503).json({ error: 'Live plays temporarily unavailable' });
+    res.json({ success: true, games, ...(unavailableGameIds.length && { unavailableGameIds }) });
   } catch (error) {
     console.error(`Error getting batch plays for ${req.params.sport}:`, error.message);
     res.status(500).json({ error: 'Failed to get batch plays' });
@@ -182,7 +185,7 @@ router.get('/:sport/team/:teamId/info', async (req, res) => {
     res.json(info);
   } catch (error) {
     console.error(`Error getting ${req.params.sport} team ${req.params.teamId} info:`, error.message);
-    res.status(500).json({ error: `Failed to get team info for ${req.params.sport}` });
+    res.status(503).json({ error: `Failed to get team info for ${req.params.sport}` });
   }
 });
 

@@ -145,7 +145,8 @@ test('six cold NBA rankings share team lookups and bound concurrent upstream req
     active--;
     if (url.pathname.endsWith('/scoreboard')) return { events: [], leagues: [{ season: { year: 2027, type: { type: 2 } } }] };
     if (url.pathname.endsWith('/teams')) return { sports: [{ leagues: [{ teams: Array.from({ length: 30 }, (_, i) => ({ team: { id: String(i + 1) } })) }] }] };
-    return {};
+    if (url.pathname.endsWith('/statistics')) return { results: { stats: { categories: [] } } };
+    return { events: [] };
   };
   const keys = ['avgPoints', 'avgPointsAgainst', 'fieldGoalPct', 'threePointFieldGoalPct', 'avgRebounds', 'avgAssists'];
   const responses = await Promise.all(keys.map(key => get('/schedule/nba/rankings/' + key)));
@@ -324,8 +325,8 @@ test('display clients can read a recent dated snapshot through an outage and rec
 });
 
 test('NFL live Gamecast bypasses the two-minute detail cache and coalesces overlapping reads', async () => {
-  response = () => ({ header: { competitions: [] } });
-  await get('/nfl/game/1234');
+  response = () => ({ header: { id: '1234', competitions: [{status: {type: {state: 'in'}}}] } });
+  assert.equal((await get('/nfl/game/1234')).status, 200);
   clock += 7000;
   await Promise.all([get('/nfl/game/1234?live=1'), get('/nfl/game/1234?live=1')]);
   assert.equal(calls.filter(url => url.includes('/summary?event=1234')).length, 2);
@@ -351,7 +352,7 @@ test('rankings recover when a failed team list is restored on the next read', as
 
 test('compact basketball details omit Gamecast and opponent fetches while the full card still includes both', async () => {
   response = url => url.pathname.endsWith('/summary')
-    ? { plays: [{ id: '9', text: 'Free throw' }], lastFiveGames: [{ team: { abbreviation: 'BUF' },
+    ? { header: { id: '42', competitions: [{ status: { type: { state: 'pre' } } }] }, plays: [{ id: '9', text: 'Free throw' }], lastFiveGames: [{ team: { abbreviation: 'BUF' },
         events: [{ gameResult: 'W', opponent: { id: '9', abbreviation: 'BOS' }, score: '2-1' }] }] }
     : { team: { record: { items: [{ type: 'total', summary: '10-4' }] } } };
   for (const sport of ['ncaab', 'nba']) {
@@ -398,7 +399,7 @@ test('compact and full recent games preserve unknown and neutral sites and get c
 
 test('NFL expanded matchup includes recent form from its cached summary and retains the full opponent name', async () => {
   response = () => ({
-    header: { league: { slug: 'nfl' } },
+    header: { id: '42', league: { slug: 'nfl' }, competitions: [{ status: { type: { state: 'pre' } } }] },
     standings: { groups: [{ standings: { entries: [{ id: '24', team: 'Los Angeles' }] } }] },
     lastFiveGames: [{ team: { abbreviation: 'KC' }, events: [{ atHome: false, gameResult: 'L', score: '20-17',
       opponent: { id: '24', abbreviation: 'LAC', displayName: 'Los Angeles Chargers' } }] }]
@@ -438,7 +439,7 @@ test('basketball history joins cached team schedules by game, opponents and seas
   const rows=[['100','8'],['101','9'],['102','11'],['103','12'],['104','13']];
   const history=rows.map(([id,opponent])=>({id,opponent:{id:opponent,curatedRank:{current:2}}}));
   function summary(){return {
-    header:{league:{slug:'mens-college-basketball'},season:{year:2027,type:2},competitions:[{
+    header:{id:'42',league:{slug:'mens-college-basketball'},season:{year:2027,type:2},competitions:[{
       date:'2026-12-05T02:00Z',status:{type:{state:'pre'}},competitors:[{team:{id:'150'}},{team:{id:'108'}}]}]},
     lastFiveGames:[{team:{id:'150',abbreviation:'DUKE'},events:history},
       {team:{id:'108',abbreviation:'HARV'},events:[{id:'201',opponent:{id:'555'}}]}]
@@ -482,7 +483,7 @@ test('a slow basketball rank feed leaves the basic card usable and warms the sha
   const feed = new Promise(resolve => { release = resolve; });
   response = async url => {
     if (url.pathname.endsWith('/summary')) return {
-      header:{league:{slug:'mens-college-basketball'},season:{year:2027},competitions:[
+      header:{id:'42',league:{slug:'mens-college-basketball'},season:{year:2027},competitions:[
         { status:{type:{state:'pre'}},competitors:[{team:{id:'4'}}] }]},
       lastFiveGames:[{team:{id:'4',abbreviation:'A'},events:[{id:'41',score:'33-11',opponent:{id:'3'}}]}]
     };
@@ -506,4 +507,213 @@ test('a slow basketball rank feed leaves the basic card usable and warms the sha
   const {data}=await get(path);
   assert.equal(data.lastFiveGames.A[0].opponentRank,15);
   assert.equal(calls.length,2);
+});
+
+function nflFinalEvent() {
+  const competitor = (homeAway, abbreviation, id, score, periods) => ({
+    id, team: { id, abbreviation }, homeAway, score: String(score),
+    linescores: periods.map(value => ({ displayValue: String(value) }))
+  });
+  return {
+    id: '401873096', date: '2026-12-04T01:15Z', season: { year: 2026, type: 2 }, week: { number: 13 },
+    competitions: [{ status: { type: { state: 'post', name: 'STATUS_FINAL', completed: true } },
+      competitors: [competitor('home', 'LAR', '14', 10, [0, 7, 3, 0]), competitor('away', 'KC', '12', 17, [0, 9, 0, 8])] }]
+  };
+}
+
+test('NFL and Today retain quarter scores from the scoreboard without a summary request', async () => {
+  const game = nflFinalEvent();
+  response = url => url.pathname.endsWith('/scoreboard')
+    ? { events: url.pathname.includes('/nfl/') ? [game] : [] } : {};
+  const week = await get('/nfl/schedule/13?season=2026&seasonType=2');
+  const today = await get('/schedule/overview/2026-12-03');
+  const overview = today.data.leagues.find(league => league.sport === 'nfl');
+  for (const result of [week.data.games[0], overview.games[0]]) {
+    assert.deepEqual(result.linescores?.away?.scores, [0, 9, 0, 8]);
+    assert.deepEqual(result.linescores?.home?.scores, [0, 7, 3, 0]);
+  }
+  assert.ok(calls.every(url => !url.includes('/summary')));
+});
+
+test('NFL final details recover from a pregame summary with the final box score and scoring plays', async () => {
+  const game = nflFinalEvent();
+  response = url => {
+    if (url.hostname === 'site.api.espn.com') return { header: { ...game, competitions: [{status:{type:{state:'pre'}}}] } };
+    return { header: game, scoringPlays: [{ text: 'Field goal', period: {number: 2}, awayScore: 3, homeScore: 0 }],
+      boxscore: { teams: [{ homeAway: 'away', statistics: [{ name: 'totalYards', displayValue: '301' }] }] } };
+  };
+  const path = '/nfl/game/401873096?final=1';
+  const results = await Promise.all([get(path), get(path)]);
+  for (const {status, data} of results) {
+    assert.equal(status, 200);
+    assert.equal(data.teamStats.away?.totalYards, '301');
+    assert.equal(data.teamStats.home, null);
+    assert.equal(data.scoringPlays[0]?.description, 'Field goal');
+    assert.deepEqual(data.linescores.away.scores, [0, 9, 0, 8]);
+  }
+  assert.equal(calls.length, 2);
+  await get(path);
+  assert.equal(calls.length, 2);
+});
+
+test('NFL summaries distinguish provider downtime from a confirmed missing game and recover on retry', async () => {
+  const path = '/nfl/game/401873096';
+  response = () => { throw new Error('provider offline'); };
+  assert.equal((await get(path)).status, 503);
+  response = () => { throw Object.assign(new Error('event missing'), {status:404}); };
+  assert.equal((await get(path)).status, 404);
+  response = () => ({header:nflFinalEvent()});
+  assert.equal((await get(path)).status, 200);
+});
+
+test('daily final game routes retry both origins, reject stale or invalid summaries, and recover', async () => {
+  for (const sport of ['nba', 'ncaab', 'nhl', 'mlb']) {
+    const path = '/schedule/' + sport + '/game/123?final=1';
+    response = () => { throw new Error('offline'); };
+    assert.equal((await get(path)).status, 503);
+    response = () => ({});
+    assert.equal((await get(path)).status, 503);
+    response = () => ({ header: { id: '123', competitions: [{ status: { type: { state: 'pre' } } }] } });
+    assert.equal((await get(path)).status, 503);
+    response = url => {
+      if (url.hostname === 'site.api.espn.com') throw new Error('offline');
+      return { header: { id: '123', competitions: [{ status: { type: { state: 'post' } }, competitors: [
+        {homeAway: 'away', score: '2', linescores: [{displayValue:'0'}, {value:2}]},
+        {homeAway: 'home', score: '3', linescores: [{value:3}, {displayValue: sport === 'mlb' ? 'X' : '-'}]}
+      ] }] } };
+    };
+    const ok = await get(path);
+    assert.equal(ok.status, 200);
+    assert.deepEqual(ok.data.linescores.away.scores, [0,2]);
+    assert.deepEqual(ok.data.linescores.home.scores, [3, sport === 'mlb' ? 'X' : null]);
+    response = () => { throw Object.assign(new Error('missing'), {status: 404}); };
+    assert.equal((await get(path.replace('123', '124'))).status, 404);
+  }
+});
+
+test('NFL injury batch distinguishes unavailable, confirmed empty, and recovered teams', async () => {
+  const path = '/nfl/injuries?teams=1,2';
+  response = () => { throw new Error('offline'); };
+  assert.equal((await get(path)).status, 503);
+  response = url => {
+    if (url.pathname.includes('/teams/1/')) throw new Error('offline');
+    return { items: [] };
+  };
+  const partial = await get(path);
+  assert.equal(partial.status, 200);
+  assert.deepEqual(partial.data.unavailableTeamIds, ['1']);
+  assert.deepEqual(partial.data['2'], []);
+  response = () => ({ items: [] });
+  const recovered = await get(path);
+  assert.deepEqual(recovered.data['1'], []);
+  assert.deepEqual(recovered.data.unavailableTeamIds || [], []);
+});
+
+test('team tabs distinguish an upstream outage from an empty news or schedule feed', async () => {
+  const path = '/schedule/nba/team/19/info';
+  response = () => { throw new Error('offline'); };
+  assert.equal((await get(path)).status, 503);
+  response = url => {
+    if (url.pathname.endsWith('/news')) throw new Error('news offline');
+    if (url.pathname.endsWith('/schedule')) return { events: [] };
+    if (url.pathname.endsWith('/statistics')) return { results: { stats: { categories: [] } } };
+    if (url.pathname.endsWith('/teams/19')) return { team: { id: '19' } };
+    return { events: [], leagues: [{season: { year: 2026, type: { type: 2 } }}] };
+  };
+  const partial = await get(path);
+  assert.equal(partial.status, 200);
+  assert.deepEqual(partial.data.unavailableSections, ['news']);
+  response = () => ({ articles: [] });
+  assert.deepEqual((await get(path)).data.unavailableSections || [], []);
+});
+
+test('college football final details bypass cached pregame data on both origins', async () => {
+  const path = '/schedule/ncaaf/game/67';
+  const summary = state => ({header: { id: '67', competitions: [{status: {type: {state}}}] }});
+  response = () => summary('pre');
+  assert.equal((await get(path)).status, 200);
+  assert.equal((await get(path + '?final=1')).status, 503);
+  response = url => summary(url.hostname === 'site.api.espn.com' ? 'pre' : 'post');
+  assert.equal((await get(path + '?final=1')).status, 200);
+});
+
+test('live plays batch retains the available games and recovers without fetching preview data', async () => {
+  let offline = true;
+  response = url => {
+    const id = url.searchParams.get('event');
+    if (!id) throw new Error('unexpected team lookup');
+    if (offline && id === '2') throw new Error('offline');
+    return {header:{id, competitions:[{status:{type:{state:'in'}}}]}, plays:[{id:'1',text:'Free throw'}],
+      lastFiveGames:[{team:{abbreviation:'DEN'},events:[{opponent:{id:'15'}}]}]};
+  };
+  const path = '/schedule/nba/games/plays?ids=1,2';
+  const partial = await get(path);
+  assert.equal(partial.status, 200);
+  assert.deepEqual(partial.data.unavailableGameIds, ['2']);
+  assert.equal(partial.data.games['1'].plays[0].text, 'Free throw');
+  assert.equal((await get('/schedule/nba/games/plays?ids=2')).status, 503);
+  offline = false;
+  assert.ok((await get(path)).data.games['2']);
+  assert.ok(calls.every(url => url.includes('/summary?')));
+});
+
+test('an unavailable season calendar leaves independent team news readable', async () => {
+  response = url => {
+    if (url.pathname.endsWith('/news')) return {articles:[{headline:'Team update'}]};
+    throw new Error('offline');
+  };
+  for (const path of ['/schedule/nhl/team/92/info', '/nfl/teams/92/info']) {
+    const result = await get(path);
+    assert.equal(result.status, 200);
+    assert.equal(result.data.news[0].headline, 'Team update');
+    assert.ok(result.data.unavailableSections.includes('stats'));
+    assert.ok(result.data.unavailableSections.includes('schedule'));
+  }
+});
+
+test('live schedule cards bypass an earlier pregame summary as soon as the scoreboard shows live', async () => {
+  for (const path of ['/nfl/game/77', '/schedule/nba/game/77', '/schedule/ncaaf/game/77']) {
+    const summary = state => ({header: {id:'77', competitions:[{status:{type:{state}}}]}});
+    response = () => summary('pre');
+    assert.equal((await get(path)).status, 200);
+    assert.equal((await get(path + '?live=1')).status, 503);
+    response = () => summary('in');
+    assert.equal((await get(path + '?live=1')).status, 200);
+  }
+});
+
+test('NFL league rankings retry missing teams and never rank a missing schedule as zero points allowed', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-03T18:00Z') });
+  const path = '/schedule/nfl/rankings/avgPointsAgainst';
+  let missing = true;
+  response = url => {
+    if (url.pathname.endsWith('/scoreboard')) return {events:[],season:{year:2026,type:2},week:{number:13},leagues:[{season:{year:2026}}]};
+    if (url.pathname.endsWith('/teams')) return {sports:[{leagues:[{teams:[{team:{id:'1'}},{team:{id:'2'}}]}]}]};
+    if (url.pathname.endsWith('/statistics')) return {results:{stats:{categories:[]}}};
+    if (url.pathname.includes('/teams/1/schedule') && missing) throw new Error('offline');
+    if (url.pathname.includes('/teams/1/schedule')) return {events:[]};
+    return {events:[{competitions:[{status:{type:{completed:true}},competitors:[{id:'2',score:'10'},{id:'3',score:'0'}]}]}]};
+  };
+  assert.equal((await get(path)).status, 503);
+  missing = false;
+  const recovered = await get(path);
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(recovered.data.rankings.map(row => [row.team.id, row.value]), [['2', 0]]);
+});
+
+test('a partial NFL player lookup retains known injuries and retries the missing player', async () => {
+  let missing = true;
+  response = url => {
+    if (url.pathname.endsWith('/injuries')) return {items:[
+      {athlete:{displayName:'Known player'},status:'Out'},{$ref:'https://sports.core.api.espn.com/injury/9'}]};
+    if (missing) throw new Error('offline');
+    return {athlete:{displayName:'Recovered player'},status:'Doubtful'};
+  };
+  const partial = await get('/nfl/injuries?teams=1');
+  assert.deepEqual(partial.data.unavailableTeamIds, ['1']);
+  assert.equal(partial.data['1'][0].player.name, 'Known player');
+  missing = false;
+  const recovered = await get('/nfl/injuries?teams=1');
+  assert.equal(recovered.data.unavailableTeamIds, undefined);
+  assert.deepEqual(recovered.data['1'].map(i => i.player.name), ['Known player','Recovered player']);
 });

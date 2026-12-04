@@ -1,3 +1,4 @@
+const { periodScores } = require('./game-summary');
 // MLB Data Service - ESPN API Integration
 const createDailySportService = require('./daily-sport');
 const { parseBoxscoreSeasonStats } = require('./espn');
@@ -22,7 +23,7 @@ function parseMLBGameDetails(data) {
   });
 
   // --- Linescores ---
-  const linescores = parseLinescores(header);
+  const linescores = periodScores(header?.competitions?.[0]?.competitors, 'mlb');
 
   // --- Scoring Plays (normalize for frontend) ---
   const rawScoringPlays = parseScoringPlays(data.plays);
@@ -297,38 +298,6 @@ function findBestMLBPlayer(boxscore, categoryName) {
   });
 
   return best;
-}
-
-/**
- * Parse linescores from header data.
- * MLB uses inning-by-inning scoring.
- */
-function parseLinescores(header) {
-  if (!header?.competitions?.[0]?.competitors) return null;
-
-  const competitors = header.competitions[0].competitors;
-  const home = competitors.find(c => c.homeAway === 'home');
-  const away = competitors.find(c => c.homeAway === 'away');
-
-  if (!home || !away) return null;
-
-  const extractScores = (competitor) => {
-    const scores = (competitor.linescores || []).map(ls => parseInt(ls.displayValue) || 0);
-    const total = parseInt(competitor.score) || scores.reduce((a, b) => a + b, 0);
-    return {
-      team: {
-        abbreviation: competitor.team?.abbreviation || '',
-        logo: competitor.team?.logo || ''
-      },
-      scores,
-      total
-    };
-  };
-
-  return {
-    home: extractScores(home),
-    away: extractScores(away)
-  };
 }
 
 /**

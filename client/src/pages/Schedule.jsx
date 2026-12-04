@@ -1,4 +1,7 @@
 import TodaySchedule from './TodaySchedule';
+import CollegeFootballSchedule from './CollegeFootballSchedule';
+import useTodaySchedule from '../hooks/useTodaySchedule';
+import { SPORT_TABS } from '../utils/schedule-tabs';
 import { getLocalDateStr } from '../utils/schedule-date';
 import useDailySchedule from '../hooks/useDailySchedule';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
@@ -12,6 +15,7 @@ import BrandLogo from '../components/BrandLogo';
 import TeamInfoDialog from '../components/TeamInfoDialog';
 import StatRankingDialog from '../components/StatRankingDialog';
 import BoxScore from '../components/BoxScore';
+import RecentOpponentRank from '../components/RecentOpponentRank';
 import { PLAYOFF_ROUNDS } from '../sports/nfl/constants';
 import { useThemedLogo, useThemedColor } from '../utils/logo';
 import { useTheme } from '../context/ThemeContext';
@@ -23,13 +27,6 @@ import ShotChart from '../components/ShotChart';
 import { trackSportTabClick, trackGamecastOpen, trackGamecastClose, trackEvent } from '../utils/analytics';
 import { trackingAPI } from '../api';
 
-const SPORT_TABS = [
-  { id: 'nfl', name: 'NFL', implemented: true, scheduleType: 'weekly' },
-  { id: 'nba', name: 'NBA', implemented: true, scheduleType: 'daily' },
-  { id: 'mlb', name: 'MLB', implemented: true, scheduleType: 'daily' },
-  { id: 'nhl', name: 'NHL', implemented: true, scheduleType: 'daily' },
-  { id: 'ncaab', name: 'NCAAB', implemented: true, scheduleType: 'daily' },
-];
 
 const SEASON_STATS_CONFIG = {
   nfl: [
@@ -191,24 +188,36 @@ export default function Schedule() {
   const [params] = useSearchParams();
   const sport = SPORT_TABS.find(tab => tab.id === params.get('sport'));
   const active = sport?.id || 'today';
+  const { board, retry, tabs } = useTodaySchedule(!sport);
+  const navigation = useRef(null);
+  useEffect(() => {
+    const nav = navigation.current;
+    const selected = nav?.querySelector('[aria-current="page"]');
+    if (!selected || nav.scrollWidth <= nav.clientWidth) return;
+    const rect = selected.getBoundingClientRect();
+    const bounds = nav.getBoundingClientRect();
+    if (rect.right > bounds.right) nav.scrollLeft += rect.right - bounds.right + 4;
+    else if (rect.left < bounds.left) nav.scrollLeft -= bounds.left - rect.left + 4;
+  }, [active, tabs]);
 
   return (
     <div className="max-w-3xl mx-auto px-3 sm:px-4 pt-0 sm:pt-8 pb-6">
-      <nav aria-label="Schedule views" className="grid grid-cols-6 mb-5 rounded-xl bg-fg/5 p-1">
-        {[{ id: 'today', name: 'Today' }, ...SPORT_TABS].map(tab => (
+      <nav ref={navigation} aria-label="Schedule views" className="mb-5 flex overflow-x-auto rounded-xl bg-fg/5 p-1">
+        {[{ id: 'today', name: 'Today' }, ...tabs].map(tab => (
           <Link key={tab.id} to={tab.id === 'today' ? '/schedule' : '/schedule?sport=' + tab.id}
             aria-current={active === tab.id ? 'page' : undefined}
             onClick={() => {
               trackSportTabClick(tab.id);
               trackingAPI.event('sport_tab_switch', { sportId: tab.id });
             }}
-            className={`rounded-lg py-2.5 text-center text-xs sm:text-sm font-semibold transition-colors ${active === tab.id
+            className={`min-w-[2.75rem] flex-1 rounded-lg py-2.5 text-center text-xs sm:text-sm font-semibold transition-colors ${active === tab.id
               ? 'bg-elevated text-fg shadow-sm ring-1 ring-fg/10' : 'text-fg/60 hover:text-fg hover:bg-fg/5'}`}>
             {tab.name}
           </Link>
         ))}
       </nav>
-      {sport ? <SportSchedule key={sport.id} selectedSport={sport.id} /> : <TodaySchedule />}
+      {active === 'ncaaf' ? <CollegeFootballSchedule /> :
+        sport ? <SportSchedule key={sport.id} selectedSport={sport.id} /> : <TodaySchedule board={board} retry={retry} tabs={tabs} />}
       {!user && (
         <Link to="/login" className="glass-card mt-6 flex items-center gap-3 rounded-xl p-3 sm:p-4 group">
           <BrandLogo size="md" />
@@ -231,6 +240,8 @@ function SportSchedule({ selectedSport }) {
   const initialUrlParams = useRef({
     game: searchParams.get('game'),
     week: searchParams.get('week'),
+    season: searchParams.get('season'),
+    seasonType: searchParams.get('seasonType'),
     date: searchParams.get('date'),
   });
   const [season, setSeason] = useState(null);
@@ -256,7 +267,7 @@ function SportSchedule({ selectedSport }) {
     if (urlDate && /^\d{4}-\d{2}-\d{2}$/.test(urlDate)) return urlDate;
     return getLocalDateStr(); // YYYY-MM-DD
   });
-  const { games: dailySchedule, loading: dailyLoading, error: dailyError, retry: retryDaily } =
+  const { games: dailySchedule, loading: dailyLoading, error: dailyError, delayed: dailyDelayed, retry: retryDaily } =
     useDailySchedule(selectedSport === 'nfl' ? null : selectedSport, selectedDate);
   const [scheduleError, setScheduleError] = useState(false);
   const [reloadSeason, setReloadSeason] = useState(0);
@@ -537,7 +548,7 @@ function SportSchedule({ selectedSport }) {
     const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
     const fetchFn = sportTab?.scheduleType === 'daily'
       ? () => scheduleAPI.getGameDetails(selectedSport, expandedGame, { live: isGameLive({ status: expandedGameStatus }) })
-      : () => nflAPI.getGameDetails(expandedGame);
+      : () => nflAPI.getGameDetails(expandedGame, { live: isGameLive({ status: expandedGameStatus }) });
 
     fetchFn().then(data => {
       if (data) setGameDetails(prev => ({ ...prev, [expandedGame]: data }));
@@ -572,7 +583,7 @@ function SportSchedule({ selectedSport }) {
       const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
       const fetchFn = sportTab?.scheduleType === 'daily'
         ? () => scheduleAPI.getGameDetails(selectedSport, expandedGame, { live: true })
-        : () => nflAPI.getGameDetails(expandedGame);
+        : () => nflAPI.getGameDetails(expandedGame, { live: true });
 
       // Check if plays contain the end-of-game marker.
       // ESPN uses typeId 402 (type: "End Game") for the actual game-ending play,
@@ -646,7 +657,7 @@ function SportSchedule({ selectedSport }) {
     const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
     const fetchFn = sportTab?.scheduleType === 'daily'
       ? () => scheduleAPI.getGameDetails(selectedSport, expandedGame, { live: true })
-      : () => nflAPI.getGameDetails(expandedGame);
+      : () => nflAPI.getGameDetails(expandedGame, { live: true });
 
     /**
      * Fetch full game details and update state.
@@ -818,15 +829,20 @@ function SportSchedule({ selectedSport }) {
     params.set('sport', selectedSport);
     const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
     if (sportTab?.scheduleType === 'weekly') {
-      if (season) params.set('week', String(selectedWeek));
+      if (season) {
+        params.set('week', String(selectedWeek));
+        params.set('season', String(season));
+        params.set('seasonType', String(selectedSeasonType));
+      }
     } else {
       params.set('date', selectedDate);
     }
     const link = initialUrlParams.current;
-    if ((link.date && link.date !== selectedDate) || (season && link.week && Number(link.week) !== selectedWeek)) link.game = null;
+    if ((link.date && link.date !== selectedDate) || (season && ((link.week && Number(link.week) !== selectedWeek) ||
+        (link.season && Number(link.season) !== season) || (link.seasonType && Number(link.seasonType) !== selectedSeasonType)))) link.game = null;
     if (link.game) params.set('game', link.game);
     if (params.toString() !== searchParams.toString()) setSearchParams(params, { replace: true });
-  }, [selectedSport, selectedWeek, selectedDate, season, expandedGame, searchParams, setSearchParams]);
+  }, [selectedSport, selectedWeek, selectedSeasonType, selectedDate, season, expandedGame, searchParams, setSearchParams]);
 
   const getTeamStandingBadges = (team) => {
     if (!team) return [];
@@ -927,9 +943,12 @@ function SportSchedule({ selectedSport }) {
             view.current.selectedWeek === previous.week && view.current.selectedSeasonType === previous.seasonType);
           if (followsCurrent) {
             const linkWeek = previous ? null : Number(initialUrlParams.current.week);
-            setSeason(year);
+            const link = initialUrlParams.current;
+            const linkYear = Number(link.season);
+            const linkType = Number(link.seasonType);
+            setSeason(!previous && linkYear >= year - 5 && linkYear <= year ? linkYear : year);
             setSelectedWeek(linkWeek >= 1 && linkWeek <= 18 ? linkWeek : week);
-            setSelectedSeasonType(seasonType);
+            setSelectedSeasonType(!previous && [1, 2, 3].includes(linkType) ? linkType : seasonType);
           }
           setCurrentYear(year);
           setCurrentWeek(week);
@@ -1100,7 +1119,7 @@ function SportSchedule({ selectedSport }) {
         const sportTab = SPORT_TABS.find(s => s.id === selectedSport);
         const details = sportTab?.scheduleType === 'daily'
           ? await scheduleAPI.getGameDetails(selectedSport, gameId, { live: gameLive })
-          : await nflAPI.getGameDetails(gameId);
+          : await nflAPI.getGameDetails(gameId, { live: gameLive });
         setGameDetails(prev => ({ ...prev, [gameId]: details }));
       } catch (error) {
         console.error('Failed to load game details:', error);
@@ -1522,6 +1541,8 @@ function SportSchedule({ selectedSport }) {
               <h4 className="text-sm font-semibold text-fg/50 uppercase tracking-wide flex items-center gap-1.5">
                 <Calendar className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 Last 5 Games
+                {teams.some(({ games }) => games.some(g => g.opponentRank != null)) &&
+                  <span className="ml-auto text-xs font-normal normal-case tracking-normal text-fg/60">Rankings at game time</span>}
               </h4>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {teams.map(({ team, games }) => (
@@ -1551,9 +1572,10 @@ function SportSchedule({ selectedSport }) {
                           <div key={i} className="flex items-center justify-between text-sm">
                             <div className="flex items-center gap-1.5 sm:gap-1.5 min-w-0">
                               <span className="text-fg/40 w-7 sm:w-auto flex-shrink-0 text-xs sm:text-sm">{dateStr}</span>
-                              <span className="text-fg/50 w-5 sm:w-5 sm:text-sm sm:text-fg/40 flex-shrink-0 text-center">{g.atVs === 'vs' ? 'vs.' : '@'}</span>
+                              <span className="text-fg/50 sm:text-fg/40 flex-shrink-0 text-center">{g.atVs === 'vs' ? 'vs.' : g.atVs === 'neutral' ? 'Neutral' : g.atVs}</span>
                               {g.opponentLogo && <img src={tl(g.opponentLogo)} alt="" className="w-4 h-4 sm:w-5 sm:h-5 object-contain flex-shrink-0" />}
                               <span className="text-fg/70 truncate">
+                                <RecentOpponentRank rank={g.opponentRank} />
                                 <span className="hidden min-[400px]:inline sm:hidden">{g.opponentName || g.opponent}</span>
                                 <span className="min-[400px]:hidden">{g.opponent || g.opponentName}</span>
                                 <span className="hidden sm:inline">{g.opponentName || g.opponent}</span>
@@ -2123,6 +2145,14 @@ function SportSchedule({ selectedSport }) {
     const isPast = isGamePast(game);
     const isLive = isGameLive(game);
     const isExpanded = expandedGame === game.id;
+    const expandButton = (
+      <button type="button" aria-expanded={isExpanded}
+        aria-label={`${isExpanded ? 'Hide' : 'Show'} matchup details for ${game.awayTeam?.name || game.awayTeam?.abbreviation} at ${game.homeTeam?.name || game.homeTeam?.abbreviation}`}
+        onClick={event => { event.stopPropagation(); toggleGameExpand(game.id, game); }}
+        className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md text-fg/60 hover:bg-fg/5 focus-visible:ring-2 focus-visible:ring-fg/60">
+        <ChevronDown aria-hidden="true" className={`h-4 w-4 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
+      </button>
+    );
     
     // Format date for mobile
     const gameDate = new Date(game.date);
@@ -2267,7 +2297,7 @@ function SportSchedule({ selectedSport }) {
                   )}
                 </>
               )}
-              <ChevronDown className={`w-4 h-4 text-fg/30 mt-1 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
+              {expandButton}
             </div>
           </div>
           
@@ -2298,7 +2328,7 @@ function SportSchedule({ selectedSport }) {
                   {game.venue}
                 </span>
               )}
-              <ChevronDown className={`w-4 h-4 text-fg/30 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
+              {expandButton}
             </div>
           </div>
 
@@ -2473,7 +2503,7 @@ function SportSchedule({ selectedSport }) {
           <DatePicker date={selectedDate} onChange={setSelectedDate} />
 
           {/* Delayed scores banner */}
-          {liveData.isDelayed && (
+          {(dailyDelayed || liveData.isDelayed) && (
             <div className="flex items-center gap-2 text-xs text-amber-400/80 bg-amber-400/10 px-3 py-2 rounded-lg mb-3">
               <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
               Scores may be delayed

@@ -195,7 +195,7 @@ router.get('/game/:gameId', async (req, res) => {
     const { gameId } = req.params;
     console.log('Fetching game details for:', gameId);
     
-    const details = await getGameDetails(gameId);
+    const details = await getGameDetails(gameId, req.query.live === '1' ? { cacheTtl: 6000 } : {});
     
     if (!details) {
       return res.status(404).json({ error: 'Game not found' });

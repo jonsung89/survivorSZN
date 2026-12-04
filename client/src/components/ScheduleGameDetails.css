@@ -1,0 +1,85 @@
+.matchup-detail-body {
+  container: matchup-details / inline-size;
+}
+
+.matchup-detail-columns {
+  display: grid;
+  align-items: start;
+  gap: 1.25rem;
+}
+
+.matchup-detail-stack {
+  display: contents;
+}
+
+.matchup-projection {
+  order: -1;
+}
+
+.matchup-players-preview {
+  order: 1;
+}
+
+@container matchup-details (min-width: 38rem) {
+  .matchup-detail-stack {
+    display: grid;
+    gap: 1.25rem;
+    min-width: 0;
+  }
+
+  .matchup-detail-columns:has(> :nth-child(2)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 2rem;
+  }
+}
+
+/* Keep the two projections distinguishable when both schools use the same color. */
+.matchup-probability-home {
+  background-image: repeating-linear-gradient(125deg, transparent 0 3px, rgb(255 255 255 / 0.42) 3px 4px);
+}
+
+.matchup-history { margin-top: 1.25rem; }
+.history-team-switch {
+  display: flex;
+  gap: .125rem;
+  padding: .15rem;
+  border-radius: .5rem;
+  background: rgb(var(--color-fg) / .055);
+}
+.history-team-switch button {
+  flex: 1;
+  min-height: 2.5rem;
+  border-radius: .375rem;
+  font-weight: 600;
+  color: rgb(var(--color-fg) / .68);
+}
+.history-team-switch button[aria-pressed="true"] {
+  background: rgb(var(--color-surface));
+  box-shadow: 0 0 0 1px rgb(var(--color-fg) / .12);
+  color: rgb(var(--color-fg));
+}
+.history-result {
+  display: grid;
+  grid-template-columns: 3.15rem minmax(0, 1fr) auto;
+  gap: .5rem;
+  align-items: center;
+  min-height: 2.125rem;
+  padding: .2rem 0;
+}
+.history-team-name {
+  align-items: center;
+  gap: .4rem;
+  padding: .35rem 0;
+  border-bottom: 1px solid rgb(var(--color-fg) / .14);
+  font-weight: 600;
+}
+.history-team-name > span { width: .25rem; height: .75rem; border-radius: .25rem; }
+.history-team-name,
+.history-team[data-current="false"] { display: none; }
+.history-team-name.always-visible { display: flex; }
+@container matchup-details (min-width: 38rem) {
+  .history-team-switch { display: none; }
+  .history-teams { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2rem; }
+  .history-team-name { display: flex; }
+  .history-team[data-current="false"] { display: block; }
+}

@@ -1,3 +1,4 @@
+import { socketOrigin } from '../api';
 import { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import { io } from 'socket.io-client';
 import { useAuth } from './AuthContext';
@@ -29,32 +30,12 @@ export function SocketProvider({ children }) {
         const token = await auth.currentUser?.getIdToken();
         if (!token) return;
         
-        // Properly extract the socket URL from VITE_API_URL
-        // VITE_API_URL might be like "https://api.example.com/api" - we need "https://api.example.com"
-        let socketUrl = 'http://localhost:3001';
-        const apiUrl = import.meta.env.VITE_API_URL;
-        if (apiUrl) {
-          try {
-            // Handle both absolute URLs and relative paths
-            if (apiUrl.startsWith('http')) {
-              const url = new URL(apiUrl);
-              socketUrl = url.origin; // Gets "https://api.example.com"
-            }
-            // If it's a relative URL like "/api", use the current origin
-            else if (apiUrl.startsWith('/')) {
-              socketUrl = window.location.origin;
-            }
-          } catch (e) {
-            console.warn('Could not parse API URL for socket:', apiUrl);
-          }
-        }
-        
-        const newSocket = io(socketUrl, {
+        const newSocket = io(socketOrigin, {
           auth: { token },
           transports: ['websocket', 'polling']
         });
         
-        console.log('🔌 Connecting to socket at:', socketUrl);
+        console.log('🔌 Connecting to socket at:', socketOrigin);
 
         newSocket.on('connect', () => {
           console.log('🔌 Socket connected');

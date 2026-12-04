@@ -390,22 +390,13 @@ router.get('/my-leagues', authMiddleware, async (req, res) => {
     const user = await getUser(req);
     if (!user) return res.status(404).json({ error: 'User not found' });
 
-    // Get current week (defaults to NFL — multi-sport will refine per-league)
-    let currentWeek = 1;
-    try {
-      const defaultProvider = getProvider('nfl');
-      const seasonResult = await defaultProvider.getCurrentSeason();
-      currentWeek = defaultProvider.espnToAppWeek(seasonResult.week || 1, seasonResult.seasonType);
-    } catch (e) {
-      console.error('Failed to get current week:', e);
-    }
-
     const leagues = await db.getAll(`
       SELECT
         l.id,
         l.name,
         l.max_strikes,
         l.start_week,
+        l.double_pick_weeks,
         l.season,
         l.status,
         l.commissioner_id,
@@ -423,20 +414,32 @@ router.get('/my-leagues', authMiddleware, async (req, res) => {
       ORDER BY l.created_at DESC
     `, [user.id]);
 
-    // Get current week picks
-    let pickMap = {};
-    try {
-      const picks = await db.getAll(`
-        SELECT league_id, team_id
-        FROM picks
-        WHERE user_id = $1 AND week = $2
-      `, [user.id, currentWeek]);
-
-      picks.forEach(p => {
-        pickMap[p.league_id] = p.team_id;
-      });
-    } catch (pickError) {
-      console.error('Failed to get picks:', pickError);
+    const currentPicks = new Map();
+    let currentWeek;
+    if (leagues.some(l => (l.sport_id || 'nfl') === 'nfl' && l.status === 'active')) {
+      let calendar;
+      const nfl = getProvider('nfl');
+      try {
+        calendar = await nfl.getCurrentSeason();
+      } catch (error) {
+        console.warn('Dashboard pick week unavailable:', error.message);
+      }
+      if (calendar && [2, 3].includes(calendar.seasonType) && calendar.displayName !== 'Offseason') {
+        currentWeek = nfl.espnToAppWeek(calendar.week, calendar.seasonType);
+        for (const l of leagues) {
+          if ((l.sport_id || 'nfl') === 'nfl' && l.status === 'active' && l.season === calendar.season &&
+              nfl.validatePeriod(currentWeek, l).valid) currentPicks.set(l.id, []);
+        }
+      }
+      if (currentPicks.size) {
+        const picks = await db.getAll(`
+          SELECT league_id, pick_number, team_id FROM picks
+          WHERE user_id = $1 AND week = $2 AND league_id = ANY($3)
+          ORDER BY league_id, pick_number`, [user.id, currentWeek, [...currentPicks.keys()]]);
+        for (const pick of picks) {
+          currentPicks.get(pick.league_id).push({ pickNumber: pick.pick_number, teamId: pick.team_id });
+        }
+      }
     }
 
     // Determine season-over status per sport+season (cached)
@@ -573,7 +576,9 @@ router.get('/my-leagues', authMiddleware, async (req, res) => {
           memberCount: parseInt(l.member_count),
           activeCount: parseInt(l.active_count),
           isCommissioner: l.commissioner_id === user.id,
-          currentPickTeamId: pickMap[l.id] || null,
+          currentPickTeamId: currentPicks.get(l.id)?.[0]?.teamId || null,
+          currentWeekPicks: currentPicks.get(l.id) || [],
+          requiredPicks: !seasonOver && currentPicks.has(l.id) ? (l.double_pick_weeks?.includes(currentWeek) ? 2 : 1) : 0,
           sportId: l.sport_id || 'nfl',
           entryFee: parseFloat(l.entry_fee) || 0,
           prizePotOverride: l.prize_pot_override ? parseFloat(l.prize_pot_override) : null,

@@ -13,13 +13,12 @@
  * doesn't affect others.
  */
 
-const { getSport } = require('../sports');
+const { getSport, getAllSports } = require('../sports');
 // Polling intervals
 const LIVE_POLL_MIN = 6 * 1000;              // minimum live poll delay
 const LIVE_POLL_MAX = 11 * 1000;             // maximum live poll delay
 const IDLE_POLL_INTERVAL = 5 * 60 * 1000;   // 5 minutes when no live games
 const PREGAME_POLL_INTERVAL = 30 * 1000;    // 30 seconds when a game is about to start
-const COORDINATION_INTERVAL = 30 * 1000;     // 30 seconds — checks if polling loops need starting
 const MAX_BACKOFF = 5 * 60 * 1000;           // 5 minutes max backoff on errors
 
 /** Random integer in [min, max] inclusive */
@@ -37,76 +36,63 @@ const LIVE_STATUSES = new Set([
 // Fields to compare when diffing game state
 const DIFF_FIELDS = ['status', 'statusDetail', 'period', 'clock', 'completed'];
 
+function scoreChanges(games) {
+  const side = team => team && { id: team.id, abbreviation: team.abbreviation, score: team.score };
+  return games.map(({ id, status, statusDetail, period, clock, completed, broadcast, homeTeam, awayTeam }) => ({
+    id, status, statusDetail, period, clock, completed, broadcast, homeTeam: side(homeTeam), awayTeam: side(awayTeam),
+  }));
+}
+
 class LiveScorePoller {
   /**
    * @param {import('socket.io').Server} io - Socket.io server instance
    * @param {string[]} sportIds - Sport IDs to poll (e.g. ['nba', 'ncaab'])
    */
-  constructor(io, sportIds = ['nba', 'ncaab']) {
+  constructor(io, sportIds = getAllSports().filter(s => s.scheduleType === 'daily').map(s => s.id)) {
     this.io = io;
     this.sportIds = sportIds;
 
-    // Per-sport state
-    this.sportState = new Map();
-    for (const sportId of sportIds) {
-      this.sportState.set(sportId, {
-        timer: null,         // setTimeout handle for next poll
-        polling: false,      // whether a poll is currently in-flight
-        failCount: 0,        // consecutive failures (for backoff)
-        prevGames: null,     // previous snapshot for diffing
-        hasLiveGames: false, // whether any game was in-progress last poll
-        delayed: false,      // whether last result used stale cache
-        lastPollDate: null,  // the date string we last polled
-      });
-    }
-
-    this.coordinationTimer = null;
+    this.sportState = new Map(sportIds.map(id => [id, {}]));
     this.running = false;
+    this.onJoin = (room, socketId) => {
+      const sport = room.startsWith('scores:') && room.slice(7);
+      const state = this.sportState.get(sport);
+      if (!state) return;
+      if (state.prevGames && state.dates?.[0] === this._getPollingDates()[0]) {
+        const socket = this.io.sockets.get(socketId);
+        const compact = socket?.rooms.has('compact-scores:' + sport);
+        socket?.emit('score-update', {
+          sport, ...(compact ? { games: scoreChanges(state.prevGames) } : { games: state.prevGames, allGames: state.prevGames }),
+          dates: state.dates,
+          delayed: Boolean(state.delayed), timestamp: state.lastSuccess,
+        });
+      }
+      if (!state.timer && !state.polling) this._schedulePoll(sport, 0);
+    };
+    this.onRoomEmpty = room => {
+      const sport = room.startsWith('scores:') && room.slice(7);
+      const state = this.sportState.get(sport);
+      if (!state) return;
+      clearTimeout(state.timer);
+      this.sportState.set(sport, {});
+    };
   }
 
-  /**
-   * Start the poller. Kicks off the coordination loop that manages per-sport
-   * polling loops.
-   */
   start() {
     if (this.running) return;
     this.running = true;
-    console.log(`[LiveScorePoller] Starting for sports: ${this.sportIds.join(', ')}`);
-
-    // Run immediately, then every COORDINATION_INTERVAL
-    this._coordinationLoop();
-    this.coordinationTimer = setInterval(() => this._coordinationLoop(), COORDINATION_INTERVAL);
+    this.io.adapter.on('join-room', this.onJoin);
+    this.io.adapter.on('delete-room', this.onRoomEmpty);
+    for (const sport of this.sportIds) {
+      if (this.io.adapter.rooms.has('scores:' + sport)) this._schedulePoll(sport, 0);
+    }
   }
 
-  /**
-   * Stop all polling loops and the coordination timer.
-   */
   stop() {
     this.running = false;
-    if (this.coordinationTimer) {
-      clearInterval(this.coordinationTimer);
-      this.coordinationTimer = null;
-    }
-    for (const [sportId, state] of this.sportState) {
-      if (state.timer) {
-        clearTimeout(state.timer);
-        state.timer = null;
-      }
-    }
-    console.log('[LiveScorePoller] Stopped');
-  }
-
-  /**
-   * Coordination loop — ensures each sport has an active polling loop.
-   * Runs every 30s to catch date rollovers and restart stalled loops.
-   */
-  _coordinationLoop() {
-    for (const sportId of this.sportIds) {
-      const state = this.sportState.get(sportId);
-      if (!state.timer && !state.polling) {
-        this._schedulePoll(sportId, 0); // Start immediately
-      }
-    }
+    this.io.adapter.off('join-room', this.onJoin);
+    this.io.adapter.off('delete-room', this.onRoomEmpty);
+    for (const sport of this.sportIds) this.onRoomEmpty('scores:' + sport);
   }
 
   /**
@@ -145,9 +131,9 @@ class LiveScorePoller {
 
     // Before 6am ET, also check yesterday's scoreboard for late games
     if (etHour < 6) {
-      const yesterday = new Date(now);
-      yesterday.setDate(yesterday.getDate() - 1);
-      const yesterdayStr = etFormatter.format(yesterday);
+      const yesterday = new Date(today + 'T12:00:00Z');
+      yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+      const yesterdayStr = yesterday.toISOString().slice(0, 10);
       return [today, yesterdayStr];
     }
 
@@ -174,7 +160,10 @@ class LiveScorePoller {
       const cacheTtl = state.hasLiveGames ? LIVE_POLL_MIN : undefined;
 
       // Fetch games for all relevant dates
-      const dailyGames = await Promise.all(dates.map(date => provider.getScheduleByDate(date, { cacheTtl })));
+      const rooms = this.io.adapter.rooms;
+      const scoresOnly = rooms.get('scores:' + sportId)?.size === rooms.get('compact-scores:' + sportId)?.size;
+      const dailyGames = await Promise.all(dates.map(date => provider.getScheduleByDate(date, { cacheTtl, scoresOnly })));
+      if (!this.running || this.sportState.get(sportId) !== state) return;
       const allGames = dailyGames.flat();
 
       // Deduplicate by game ID (in case a game appears on both dates)
@@ -191,22 +180,23 @@ class LiveScorePoller {
 
       // Diff against previous snapshot
       const changedGames = this._diffGames(state.prevGames, games);
+      const firstSnapshot = !state.prevGames || state.dates?.join() !== dates.join();
       state.prevGames = games;
+      state.lastSuccess = Date.now();
+      state.dates = dates;
 
       // Check for live games
       const hasLiveGames = games.some(g => LIVE_STATUSES.has(g.status));
       state.hasLiveGames = hasLiveGames;
-      state.lastPollDate = dates[0];
+
 
       // Emit updates if anything changed
-      if (changedGames.length > 0 || recovered) {
-        this._emitUpdates(sportId, changedGames, {
+      if (firstSnapshot || changedGames.length > 0 || recovered) {
+        this._emitUpdates(sportId, firstSnapshot ? games : changedGames, {
           allGames: games,
           delayed: false,
-          timestamp: Date.now(),
+          timestamp: state.lastSuccess,
         });
-
-
       }
 
       // Schedule next poll — adapt cadence to game state
@@ -238,7 +228,8 @@ class LiveScorePoller {
 
     } catch (error) {
       // Exponential backoff on failure
-      state.failCount++;
+      if (!this.running || this.sportState.get(sportId) !== state) return;
+      state.failCount = (state.failCount || 0) + 1;
       state.delayed = true;
       const backoff = Math.min(LIVE_POLL_MIN * Math.pow(2, state.failCount), MAX_BACKOFF);
       console.error(`[LiveScorePoller] ${sportId} poll failed (attempt ${state.failCount}):`, error.message);
@@ -249,7 +240,7 @@ class LiveScorePoller {
         this._emitUpdates(sportId, [], {
           allGames: state.prevGames,
           delayed: true,
-          timestamp: Date.now(),
+          timestamp: state.lastSuccess,
         });
       }
 
@@ -317,13 +308,12 @@ class LiveScorePoller {
    */
   _emitUpdates(sportId, changedGames, meta) {
     const room = `scores:${sportId}`;
-    this.io.to(room).emit('score-update', {
-      sport: sportId,
-      games: changedGames,
-      allGames: meta.allGames,
-      delayed: meta.delayed,
-      timestamp: meta.timestamp,
-    });
+    const compactRoom = 'compact-scores:' + sportId;
+    const status = { sport: sportId, delayed: meta.delayed, timestamp: meta.timestamp, dates: this.sportState.get(sportId).dates };
+    this.io.to(room).except(compactRoom).emit('score-update', { ...status, games: changedGames, allGames: meta.allGames });
+    if (this.io.adapter.rooms.has(compactRoom)) {
+      this.io.to(compactRoom).emit('score-update', { ...status, games: scoreChanges(changedGames) });
+    }
   }
 }
 

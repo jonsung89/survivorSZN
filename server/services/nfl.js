@@ -1,5 +1,5 @@
 // NFL Data Service - ESPN API Integration with Enhanced Stats
-const { fetchWithCache, fetchScoreboard, clearCache: clearEspnCache, parseBoxscoreSeasonStats } = require('./espn');
+const { fetchWithCache, fetchScoreboard, clearCache: clearEspnCache, parseBoxscoreSeasonStats, parseLastFiveGames } = require('./espn');
 const API_BASE = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl';
 
 const { getEspnWeekParams } = require('../sports/nfl/week-utils');
@@ -792,11 +792,11 @@ const getGameWinner = (game) => {
 };
 
 // Get detailed game info including box scores and player stats
-const getGameDetails = async (gameId) => {
+const getGameDetails = async (gameId, { cacheTtl = 2 * 60 * 1000 } = {}) => {
   try {
     const url = `${API_BASE}/summary?event=${gameId}`;
     // console.log(`Fetching game details for ${gameId}...`);
-    const data = await fetchWithCache(url, 2 * 60 * 1000); // 2 min cache for game details
+    const data = await fetchWithCache(url, cacheTtl);
 
     if (!data) {
       // console.log('No data returned for game details');
@@ -1046,6 +1046,7 @@ const getGameDetails = async (gameId) => {
       winProbability: parseWinProbability(),
       scoringPlays: parseScoringPlays(data.drives?.previous),
       seasonAverages: parseBoxscoreSeasonStats(boxscore),
+      lastFiveGames: parseLastFiveGames(data),
       playerStats: parsePlayerStatsFromBoxscore()
     };
 

@@ -656,8 +656,9 @@ function setupScoresNamespace(io) {
   const scoresNs = io.of('/scores');
 
   scoresNs.on('connection', (socket) => {
-    socket.on('subscribe-scores', (sportId) => {
+    socket.on('subscribe-scores', (sportId, options) => {
       if (typeof sportId === 'string' && sportId.length < 20) {
+        if (options?.compact === true) socket.join(`compact-scores:${sportId}`);
         socket.join(`scores:${sportId}`);
       }
     });
@@ -665,6 +666,7 @@ function setupScoresNamespace(io) {
     socket.on('unsubscribe-scores', (sportId) => {
       if (typeof sportId === 'string' && sportId.length < 20) {
         socket.leave(`scores:${sportId}`);
+        socket.leave(`compact-scores:${sportId}`);
       }
     });
   });

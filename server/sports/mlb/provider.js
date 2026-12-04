@@ -36,15 +36,6 @@ class MLBProvider extends BaseSportProvider {
     return mlbService.getLeagueStatRankings(statKey);
   }
 
-  async isSeasonOver(season) {
-    const now = new Date();
-    const year = now.getFullYear();
-    const month = now.getMonth();
-    if (season < year) return true;
-    if (season === year && month >= 10) return true; // November+
-    return false;
-  }
-
   clearCache() {}
 }
 

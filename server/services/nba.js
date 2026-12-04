@@ -8,7 +8,7 @@ const API_BASE = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba';
  * Parse ESPN summary response for NBA game details
  * Extracts leaders, linescores, scoring plays, and team stats
  */
-function parseNBAGameDetails(data) {
+function parseNBAGameDetails(data, { compact = false } = {}) {
   const boxscore = data.boxscore;
   const header = data.header;
 
@@ -50,7 +50,7 @@ function parseNBAGameDetails(data) {
   const playerStats = parsePlayerStats(boxscore);
 
   // --- Play-by-play data (for Gamecast / Shot Chart) ---
-  const plays = parsePlays(data);
+  const plays = compact ? undefined : parsePlays(data);
 
   return { leaders, scoringPlays, linescores, teamStats, winProbability, seasonAverages, playerStats, plays };
 }

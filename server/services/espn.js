@@ -54,9 +54,23 @@ function statCategories(data) {
 function fetchWithCache(url, ttl = CACHE_TTL, valid) {
   if (!valid) return cachedRequest(url, ttl, () => fetchDetails(url));
   return cachedRequest('validated:' + url, ttl, async () => {
-    const data = await fetchDetails(url);
-    if (!valid(data)) throw new Error('Incomplete ESPN response');
-    return data;
+    const read = async source => {
+      const data = await fetchDetails(source);
+      if (!valid(data)) throw new Error('Incomplete ESPN response');
+      return data;
+    };
+    try {
+      return await read(url);
+    } catch (primaryError) {
+      const origin = 'https://site.api.espn.com/';
+      if (!url.startsWith(origin)) throw primaryError;
+      try {
+        return await read(url.replace(origin, 'https://site.web.api.espn.com/'));
+      } catch (alternateError) {
+        const status = primaryError.status === 404 && alternateError.status === 404 ? 404 : 503;
+        throw Object.assign(new Error(`ESPN feed ${new URL(url).pathname}: ${primaryError.message} / ${alternateError.message}`), { status });
+      }
+    }
   });
 }
 

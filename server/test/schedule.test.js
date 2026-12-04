@@ -627,6 +627,44 @@ test('team tabs distinguish an upstream outage from an empty news or schedule fe
   assert.deepEqual((await get(path)).data.unavailableSections || [], []);
 });
 
+test('team tabs recover from incomplete and unavailable primary feeds in the same request', async () => {
+  const path = '/schedule/nba/team/2/info';
+  response = url => {
+    if (url.pathname.endsWith('/scoreboard')) return {events: [], leagues: [{season: {year: 2027, type: {type: 2}}}]};
+    if (url.hostname === 'site.api.espn.com') {
+      if (url.pathname.endsWith('/teams/2')) throw Object.assign(new Error('Missing on primary'), {status: 404});
+      return {};
+    }
+    if (url.pathname.endsWith('/teams/2')) return {team: {id: '2', displayName: 'Boston Celtics'}};
+    if (url.pathname.endsWith('/schedule')) return {events: []};
+    if (url.pathname.endsWith('/statistics')) return {results: {stats: {categories: []}}};
+    if (url.pathname.endsWith('/news')) return {articles: [{headline: 'Boston team update'}]};
+    throw new Error('Unexpected lookup');
+  };
+  const results = await Promise.all([get(path), get(path)]);
+  for (const result of results) {
+    assert.equal(result.status, 200);
+    assert.equal(result.data.team.name, 'Boston Celtics');
+    assert.deepEqual(result.data.unavailableSections, []);
+    assert.equal(result.data.news[0].headline, 'Boston team update');
+  }
+  assert.equal(calls.filter(u => new URL(u).hostname === 'site.web.api.espn.com').length, 4);
+});
+
+test('a missing team requires confirmation from both origins', async () => {
+  const path = '/schedule/nba/team/2/info';
+  let alternateMissing = false;
+  response = url => {
+    if (url.pathname.endsWith('/teams/2') && (url.hostname === 'site.api.espn.com' || alternateMissing)) {
+      throw Object.assign(new Error('Missing team'), {status: 404});
+    }
+    throw new Error('Feed unavailable');
+  };
+  assert.equal((await get(path)).status, 503);
+  alternateMissing = true;
+  assert.equal((await get(path)).status, 404);
+});
+
 test('college football final details bypass cached pregame data on both origins', async () => {
   const path = '/schedule/ncaaf/game/67';
   const summary = state => ({header: { id: '67', competitions: [{status: {type: {state}}}] }});

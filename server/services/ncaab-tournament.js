@@ -4,8 +4,8 @@
 const { fetchWithCache } = require('./espn');
 const { SEED_MATCHUPS, getSlotRound, getNextSlot, ROUND_BOUNDARIES } = require('../utils/bracket-slots');
 const { getDraftProspects, normalizeName } = require('./nba-draft');
-const Anthropic = require('@anthropic-ai/sdk');
-const { db } = require('../db/supabase');
+const { generateReportText } = require('./report-text');
+const { db, transaction } = require('../db/supabase');
 
 const API_BASE = 'https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball';
 const BPI_API_BASE = 'https://sports.core.api.espn.com/v2/sports/basketball/leagues/mens-college-basketball';
@@ -150,9 +150,27 @@ function orderRegionsByFFPairings(regionOrder, eventMap) {
   return [...pairs[0], ...pairs[1]];
 }
 
-/**
- * Build the full 64-team tournament bracket from ESPN data
- */
+function scoreValue(score) {
+  const value = typeof score === 'object' ? score?.value ?? score?.displayValue : score;
+  if (value == null || !/^\d+$/.test(String(value))) return null;
+  return Number(value);
+}
+
+function tournamentStatus(type, competitors) {
+  if (type?.name === 'STATUS_FINAL' || type?.completed) {
+    const winner = competitors.find(c => c.winner === true);
+    const loser = competitors.find(c => c.winner !== true);
+    const winnerId = winner?.team?.id ?? winner?.id;
+    const loserId = loser?.team?.id ?? loser?.id;
+    const won = scoreValue(winner?.score);
+    const lost = scoreValue(loser?.score);
+    return competitors.length === 2 && Number(winnerId) > 0 && Number(loserId) > 0 && String(winnerId) !== String(loserId) &&
+      won !== null && lost !== null && won > lost ? 'STATUS_FINAL' : 'STATUS_UNKNOWN';
+  }
+  return type?.state === 'in' ? 'STATUS_IN_PROGRESS' : type?.name || 'STATUS_SCHEDULED';
+}
+
+/** Build the tournament bracket from ESPN events. */
 async function getTournamentBracket(season) {
   const events = await fetchTournamentGames(season);
 
@@ -188,7 +206,7 @@ async function getTournamentBracket(season) {
         color: team.color ? `#${team.color}` : '#666',
         seed: seed && seed < 99 ? seed : null,
         record,
-        score: c.score ? parseInt(c.score) : null,
+        score: scoreValue(c.score),
         winner: c.winner || false,
         homeAway: c.homeAway,
       };
@@ -203,7 +221,7 @@ async function getTournamentBracket(season) {
       round,
       team1: teamData[0] || null,
       team2: teamData[1] || null,
-      status: competition.status?.type?.name || 'STATUS_SCHEDULED',
+      status: tournamentStatus(competition.status?.type, competitors),
       statusDetail: competition.status?.type?.detail || '',
       startDate: event.date,
       venue: competition.venue?.fullName || '',
@@ -516,40 +534,25 @@ async function fetchBpiData(teamId, season) {
 
 /**
  * Generate an AI-powered scouting report using Claude API.
- * Caches results for 12 hours. Falls back to template summary on failure.
  */
-async function generateAiScoutingReport(teamData, fallbackSummary) {
-  // Read API key from dotenv parsed result (dotenv may not override existing empty env vars)
-  const dotenvResult = require('dotenv').config({ path: require('path').resolve(__dirname, '../../.env') });
-  const apiKey = dotenvResult.parsed?.ANTHROPIC_API_KEY || process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) return fallbackSummary;
+async function generateAiScoutingReport(teamData) {
+  // Build data context for Claude
+  const bpi = teamData.bpiData;
+  const players = (teamData.keyPlayers || []).slice(0, 5);
+  const playerLines = players.map(p => {
+    const s = p.stats || {};
+    return `  ${p.name} (${p.position}, ${p.year}): ${s.ppg || '?'} PPG, ${s.rpg || '?'} RPG, ${s.apg || '?'} APG, ${s.fgPct || '?'}% FG`;
+  }).join('\n');
 
-  const teamCacheKey = `ai-report-${teamData.id}`;
-  const cached = aiReportCache.get(teamCacheKey);
-  if (cached && Date.now() - cached.timestamp < AI_REPORT_CACHE_TTL) {
-    return cached.data;
-  }
+  const last5Lines = (teamData.last5 || []).map(g =>
+    `  ${g.result} ${g.atVs} ${g.opponent?.name || '?'} ${g.score}`
+  ).join('\n');
 
-  try {
-    const client = new Anthropic({ apiKey });
+  const vs25 = teamData.vsTop25 || {};
+  const stats = teamData.seasonStats || {};
+  const getStat = (key, alt) => stats[key]?.value || (alt && stats[alt]?.value) || '?';
 
-    // Build data context for Claude
-    const bpi = teamData.bpiData;
-    const players = (teamData.keyPlayers || []).slice(0, 5);
-    const playerLines = players.map(p => {
-      const s = p.stats || {};
-      return `  ${p.name} (${p.position}, ${p.year}): ${s.ppg || '?'} PPG, ${s.rpg || '?'} RPG, ${s.apg || '?'} APG, ${s.fgPct || '?'}% FG`;
-    }).join('\n');
-
-    const last5Lines = (teamData.last5 || []).map(g =>
-      `  ${g.result} ${g.atVs} ${g.opponent?.name || '?'} ${g.score}`
-    ).join('\n');
-
-    const vs25 = teamData.vsTop25 || {};
-    const stats = teamData.seasonStats || {};
-    const getStat = (key, alt) => stats[key]?.value || (alt && stats[alt]?.value) || '?';
-
-    const prompt = `You are an expert college basketball analyst. Write a concise but insightful scouting report for the following NCAA tournament team. Focus on playing style, key strengths, notable weaknesses, and tournament outlook. Be specific and analytical — avoid generic filler. Write 3-4 short paragraphs.
+  const prompt = `You are an expert college basketball analyst. Write a concise but insightful scouting report for the following NCAA tournament team. Focus on playing style, key strengths, notable weaknesses, and tournament outlook. Be specific and analytical — avoid generic filler. Write 3-4 short paragraphs.
 
 TEAM: ${teamData.name} (${teamData.conference})
 Record: ${teamData.record} | Seed: #${teamData.seed || '?'} | Coach: ${teamData.coach || 'Unknown'}
@@ -571,19 +574,7 @@ VS RANKED: ${vs25.wins || 0}-${vs25.losses || 0}
 
 Write the scouting report now using markdown formatting. Use **bold** for key stats and player names. Separate paragraphs with blank lines. No headers — just flowing paragraphs with bold emphasis on important details.`;
 
-    const message = await client.messages.create({
-      model: 'claude-sonnet-4-20250514',
-      max_tokens: 500,
-      messages: [{ role: 'user', content: prompt }],
-    });
-
-    const report = message.content?.[0]?.text || fallbackSummary;
-    aiReportCache.set(teamCacheKey, { data: report, timestamp: Date.now() });
-    return report;
-  } catch (err) {
-    console.warn(`[AI Scouting] Failed for ${teamData.name}:`, err.message);
-    return fallbackSummary;
-  }
+  return generateReportText(prompt, 1536);
 }
 
 /**
@@ -591,44 +582,15 @@ Write the scouting report now using markdown formatting. Use **bold** for key st
  * Uses the detailed report as context so we don't re-fetch team data.
  * Cached separately for 12 hours.
  */
-async function generateConciseReport(teamId, teamName, detailedReport) {
-  const dotenvResult = require('dotenv').config({ path: require('path').resolve(__dirname, '../../.env') });
-  const apiKey = dotenvResult.parsed?.ANTHROPIC_API_KEY || process.env.ANTHROPIC_API_KEY;
-  if (!apiKey || !detailedReport) return null;
-
-  const cacheKey = `ai-concise-${teamId}`;
+async function generateConciseReport(teamId, teamName, detailedReport, season) {
+  const cacheKey = `ai-concise-${season}-${teamId}`;
   const cached = aiReportCache.get(cacheKey);
-  if (cached && Date.now() - cached.timestamp < AI_REPORT_CACHE_TTL) {
-    return cached.data;
-  }
-
-  try {
-    const client = new Anthropic({ apiKey });
-
-    const message = await client.messages.create({
-      model: 'claude-sonnet-4-20250514',
-      max_tokens: 1024,
-      messages: [{
-        role: 'user',
-        content: `Condense this scouting report into a punchy 2-3 sentence TL;DR. Keep the most important insights — playing style, biggest strength, biggest concern, and tournament outlook. Be direct and specific. Use **bold** for key stats. Do NOT prefix with "TL;DR:" or any label — just write the sentences directly.\n\nTEAM: ${teamName}\n\nDETAILED REPORT:\n${detailedReport}`,
-      }],
-    });
-
-    // If truncated, the response is incomplete — don't use it
-    if (message.stop_reason === 'max_tokens') {
-      console.warn(`[AI Concise] Response truncated for ${teamName}, skipping`);
-      return null;
-    }
-
-    const concise = message.content?.[0]?.text || null;
-    if (concise) {
-      aiReportCache.set(cacheKey, { data: concise, timestamp: Date.now() });
-    }
-    return concise;
-  } catch (err) {
-    console.warn(`[AI Concise] Failed for ${teamName}:`, err.message);
-    return null;
-  }
+  if (cached?.source === detailedReport && Date.now() - cached.timestamp < AI_REPORT_CACHE_TTL) return cached.data;
+  const prompt = `Condense this scouting report into a punchy 2-3 sentence TL;DR. Keep the most important insights — playing style, biggest strength, biggest concern, and tournament outlook. Be direct and specific. Use **bold** for key stats. Do NOT prefix with "TL;DR:" or any label — just write the sentences directly.\n\nTEAM: ${teamName}\n\nDETAILED REPORT:\n${detailedReport}`;
+  const concise = await generateReportText(prompt, 1024);
+  if (aiReportCache.size >= 512) aiReportCache.delete(aiReportCache.keys().next().value);
+  aiReportCache.set(cacheKey, { source: detailedReport, data: concise, timestamp: Date.now() });
+  return concise;
 }
 
 /**
@@ -705,30 +667,17 @@ ${playerLines || '  (No data)'}`;
 }
 
 async function generateMatchupReport(team1Data, team2Data, season, { force = false, round = null } = {}) {
-  const dotenvResult = require('dotenv').config({ path: require('path').resolve(__dirname, '../../.env') });
-  const apiKey = dotenvResult.parsed?.ANTHROPIC_API_KEY || process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) return null;
-
   const [sortedId1, sortedId2] = sortTeamIds(team1Data.id, team2Data.id);
-  const cacheKey = `ai-matchup-${sortedId1}-${sortedId2}`;
-
   if (!force) {
-    const cached = aiReportCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < AI_REPORT_CACHE_TTL) {
-      return cached.data;
-    }
-
     // Check DB
     const stored = await getStoredMatchupReport(team1Data.id, team2Data.id, season);
     if (stored?.report && stored?.conciseReport) {
       const result = { report: stored.report, conciseReport: stored.conciseReport };
-      aiReportCache.set(cacheKey, { data: result, timestamp: Date.now() });
       return result;
     }
   }
 
   try {
-    const client = new Anthropic({ apiKey });
 
     const prompt = `You are an expert college basketball analyst providing a neutral, balanced matchup analysis for an NCAA tournament game. Analyze how these two teams match up against each other.
 
@@ -754,45 +703,25 @@ ${buildMatchupTeamContext(team2Data)}
 
 Write the analysis now.`;
 
-    const message = await client.messages.create({
-      model: 'claude-sonnet-4-20250514',
-      max_tokens: 1500,
-      messages: [{ role: 'user', content: prompt }],
-    });
-
-    if (message.stop_reason === 'max_tokens') {
-      console.warn(`[AI Matchup] Response truncated for ${team1Data.name} vs ${team2Data.name}, skipping`);
-      return null;
-    }
-
-    const text = message.content?.[0]?.text || '';
+    const text = await generateReportText(prompt, 1500);
     const fullMatch = text.match(/===FULL REPORT===\s*([\s\S]*?)(?=\s*===CONCISE REPORT===)/);
     const conciseMatch = text.match(/===CONCISE REPORT===\s*([\s\S]*)/);
 
-    const report = fullMatch ? fullMatch[1].trim() : text.trim();
+    const report = fullMatch?.[1]?.trim();
     const conciseReport = conciseMatch ? conciseMatch[1].trim() : null;
 
-    if (report) {
-      const result = { report, conciseReport };
-      aiReportCache.set(cacheKey, { data: result, timestamp: Date.now() });
-      // Store in DB
-      try {
-        await db.query(
-          `INSERT INTO matchup_reports (team1_id, team2_id, season, report, concise_report, round, generated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, NOW())
-           ON CONFLICT (team1_id, team2_id, season) DO UPDATE SET
-             report = EXCLUDED.report,
-             concise_report = EXCLUDED.concise_report,
-             round = COALESCE(EXCLUDED.round, matchup_reports.round),
-             generated_at = NOW()`,
-          [sortedId1, sortedId2, season, report, conciseReport, round]
-        );
-      } catch (dbErr) {
-        console.warn(`[AI Matchup] DB store failed:`, dbErr.message);
-      }
-      return result;
-    }
-    return null;
+    if (!report || !conciseReport) return null;
+    await db.query(
+      `INSERT INTO matchup_reports (team1_id, team2_id, season, report, concise_report, round, generated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW())
+       ON CONFLICT (team1_id, team2_id, season) DO UPDATE SET
+         report = EXCLUDED.report,
+         concise_report = EXCLUDED.concise_report,
+         round = COALESCE(EXCLUDED.round, matchup_reports.round),
+         generated_at = NOW()`,
+      [sortedId1, sortedId2, season, report, conciseReport, round]
+    );
+    return { report, conciseReport };
   } catch (err) {
     console.warn(`[AI Matchup] Failed for ${team1Data.name} vs ${team2Data.name}:`, err.status, err.message, err.error || '');
     return null;
@@ -843,10 +772,6 @@ async function generateAllReports(season, { teamId: singleTeamId, force = false,
         }
       }
 
-      // Clear in-memory cache so we don't return stale/truncated data
-      aiReportCache.delete(`ai-report-${tid}`);
-      aiReportCache.delete(`ai-concise-${tid}`);
-
       console.log(`[Scouting] Generating report for ${label}...`);
 
       // Fetch ESPN data (same as getTeamBreakdown)
@@ -890,12 +815,11 @@ async function generateAllReports(season, { teamId: singleTeamId, force = false,
       // Fetch stats for all roster players, then composite score picks the best 5
       const keyPlayers = await enrichPlayersWithStats(rawPlayers, rawPlayers.length);
 
-      const templateSummary = generateTeamSummary(basic, seasonStats);
       const fullTeamData = { ...basic, seasonStats, last5, last10, vsTop25, keyPlayers, bpiData };
 
       // Generate AI reports
-      const report = await generateAiScoutingReport(fullTeamData, templateSummary);
-      const conciseReport = await generateConciseReport(tid, basic.name, report);
+      const report = await generateAiScoutingReport(fullTeamData);
+      const conciseReport = await generateConciseReport(tid, basic.name, report, season);
 
       // Upsert to DB
       await db.query(
@@ -907,12 +831,6 @@ async function generateAllReports(season, { teamId: singleTeamId, force = false,
            generated_at = NOW()`,
         [String(tid), season, report, conciseReport]
       );
-
-      // Also populate the in-memory cache so immediate requests are fast
-      aiReportCache.set(`ai-report-${tid}`, { data: report, timestamp: Date.now() });
-      if (conciseReport) {
-        aiReportCache.set(`ai-concise-${tid}`, { data: conciseReport, timestamp: Date.now() });
-      }
 
       generated++;
       console.log(`[Scouting] ✅ ${label} done`);
@@ -1337,8 +1255,8 @@ async function getTournamentResults(season) {
     const comp = event.competitions?.[0];
     if (!comp) continue;
 
-    const status = comp.status?.type?.name;
     const competitors = comp.competitors || [];
+    const status = tournamentStatus(comp.status?.type, competitors);
 
     let winningTeamId = null;
     let losingTeamId = null;
@@ -1350,8 +1268,8 @@ async function getTournamentResults(season) {
       const loser = competitors.find(c => !c.winner);
       winningTeamId = winner ? String(winner.team?.id) : null;
       losingTeamId = loser ? String(loser.team?.id) : null;
-      winningScore = winner ? parseInt(winner.score) : null;
-      losingScore = loser ? parseInt(loser.score) : null;
+      winningScore = scoreValue(winner?.score);
+      losingScore = scoreValue(loser?.score);
     }
 
     results[event.id] = {
@@ -1365,7 +1283,7 @@ async function getTournamentResults(season) {
       losingScore,
       competitors: competitors.map(c => ({
         teamId: String(c.team?.id),
-        score: parseInt(c.score) || 0,
+        score: scoreValue(c.score),
         homeAway: c.homeAway,
       })),
     };
@@ -1480,6 +1398,7 @@ const SCHOOL_ALIASES = {
 
 // Route-level cache for assembled prospect watch data
 let prospectWatchCache = null;
+let prospectWatchCacheSeason;
 let prospectWatchCacheTime = 0;
 const PROSPECT_WATCH_CACHE_TTL = 2 * 60 * 1000; // 2 minutes
 
@@ -1568,7 +1487,7 @@ function parsePlayerFromBoxscore(boxscore, teamId, prospectNormalizedName) {
  */
 async function getProspectTournamentStats(season) {
   // Check route-level cache
-  if (prospectWatchCache && Date.now() - prospectWatchCacheTime < PROSPECT_WATCH_CACHE_TTL) {
+  if (prospectWatchCacheSeason === season && prospectWatchCache && Date.now() - prospectWatchCacheTime < PROSPECT_WATCH_CACHE_TTL) {
     return prospectWatchCache;
   }
 
@@ -1901,6 +1820,7 @@ async function getProspectTournamentStats(season) {
   }
 
   const result = { prospects: prospectData };
+  prospectWatchCacheSeason = season;
   prospectWatchCache = result;
   prospectWatchCacheTime = Date.now();
 
@@ -1920,8 +1840,12 @@ async function syncTournamentFromESPN(season) {
     return null;
   }
 
+  return transaction(client => persistTournamentBoard(client, season, bracketData));
+}
+
+async function persistTournamentBoard(client, season, bracketData) {
   // Upsert tournament row — freeze regions on first insert, preserve existing on conflict
-  const tourney = await db.getOne(
+  const { rows: [tourney] } = await client.query(
     `INSERT INTO tournaments (season, regions, status, first_game_time, created_at)
      VALUES ($1, $2, 'bracket_set', $3, NOW())
      ON CONFLICT (season) DO UPDATE SET updated_at = NOW()
@@ -1971,7 +1895,7 @@ async function syncTournamentFromESPN(season) {
         }
       }
     }
-    await db.query(
+    await client.query(
       `INSERT INTO tournament_teams (tournament_id, espn_team_id, name, abbreviation, short_name, logo, color, seed, region_index, record, is_first_four)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        ON CONFLICT (tournament_id, espn_team_id) DO UPDATE SET
@@ -2006,7 +1930,7 @@ async function syncTournamentFromESPN(season) {
     const t1Score = slot.team1?.score != null ? slot.team1.score : null;
     const t2Score = slot.team2?.score != null ? slot.team2.score : null;
 
-    await db.query(
+    await client.query(
       `INSERT INTO tournament_games (tournament_id, slot_number, round, region_index, espn_event_id, team1_espn_id, team2_espn_id, status, winning_team_espn_id, losing_team_espn_id, team1_score, team2_score, start_time, venue, broadcast, status_detail)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
        ON CONFLICT (tournament_id, slot_number) WHERE slot_number IS NOT NULL DO UPDATE SET
@@ -2051,21 +1975,28 @@ async function syncTournamentFromESPN(season) {
          start_time = COALESCE(EXCLUDED.start_time, tournament_games.start_time),
          venue = COALESCE(EXCLUDED.venue, tournament_games.venue),
          broadcast = COALESCE(EXCLUDED.broadcast, tournament_games.broadcast),
-         updated_at = NOW()`,
+         updated_at = NOW()
+       WHERE tournament_games.status <> 'final' OR EXCLUDED.status = 'final'
+          OR (EXCLUDED.espn_event_id IS NOT NULL AND EXCLUDED.espn_event_id IS DISTINCT FROM tournament_games.espn_event_id)`,
       [tournamentId, slotNum, round, regionIdx, slot.espnEventId || null, team1Id, team2Id, gameStatus, winnerId, loserId, t1Score, t2Score, slot.startDate || null, slot.venue || null, slot.broadcast || null, slot.statusDetail || null]
     );
   }
 
   // Upsert First Four games
-  let ffIndex = 0;
+  const { rows: openingGames } = await client.query(
+    'SELECT espn_event_id, first_four_index FROM tournament_games WHERE tournament_id=$1 AND first_four_index IS NOT NULL',
+    [tournamentId]);
+  const openingIndex = new Map(openingGames.map(g => [g.espn_event_id, g.first_four_index]));
+  let nextIndex = Math.max(-1, ...openingIndex.values()) + 1;
   for (const [eventId, event] of Object.entries(bracketData.events || {})) {
     if (event.round !== -1) continue;
+    const ffIndex = openingIndex.has(eventId) ? openingIndex.get(eventId) : nextIndex++;
     const regionIdx = canonicalRegions.indexOf(event.region);
     const gameStatus = event.status === 'STATUS_FINAL' ? 'final' : event.status === 'STATUS_IN_PROGRESS' ? 'in_progress' : 'pending';
     const winnerId = gameStatus === 'final' ? (event.team1?.winner ? String(event.team1.id) : String(event.team2.id)) : null;
     const loserId = gameStatus === 'final' ? (event.team1?.winner ? String(event.team2.id) : String(event.team1.id)) : null;
 
-    await db.query(
+    await client.query(
       `INSERT INTO tournament_games (tournament_id, first_four_index, round, region_index, espn_event_id, team1_espn_id, team2_espn_id, status, winning_team_espn_id, losing_team_espn_id, team1_score, team2_score, start_time, venue, broadcast)
        VALUES ($1, $2, -1, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
        ON CONFLICT (tournament_id, first_four_index) WHERE first_four_index IS NOT NULL DO UPDATE SET
@@ -2074,21 +2005,22 @@ async function syncTournamentFromESPN(season) {
          losing_team_espn_id = COALESCE(EXCLUDED.losing_team_espn_id, tournament_games.losing_team_espn_id),
          team1_score = COALESCE(EXCLUDED.team1_score, tournament_games.team1_score),
          team2_score = COALESCE(EXCLUDED.team2_score, tournament_games.team2_score),
-         updated_at = NOW()`,
+         updated_at = NOW()
+       WHERE tournament_games.status <> 'final' OR EXCLUDED.status = 'final'`,
       [tournamentId, ffIndex, regionIdx >= 0 ? regionIdx : null, eventId,
        event.team1?.id ? String(event.team1.id) : null, event.team2?.id ? String(event.team2.id) : null,
        gameStatus, winnerId, loserId,
        event.team1?.score, event.team2?.score,
        event.startDate || null, event.venue || null, event.broadcast || null]
     );
-    ffIndex++;
+
   }
 
   // Propagate First Four winners into R64 slots
-  await propagateFirstFourWinners(tournamentId);
+  await propagateFirstFourWinners(tournamentId, client);
 
   // Update tournament status based on game states
-  const gameStats = await db.getOne(
+  const { rows: [gameStats] } = await client.query(
     `SELECT
        COUNT(*) FILTER (WHERE status = 'final') as completed,
        COUNT(*) FILTER (WHERE status = 'in_progress') as live,
@@ -2100,7 +2032,7 @@ async function syncTournamentFromESPN(season) {
   let status = 'bracket_set';
   if (gameStats.championship_final) status = 'completed';
   else if (parseInt(gameStats.completed) > 0 || parseInt(gameStats.live) > 0) status = 'in_progress';
-  await db.query('UPDATE tournaments SET status = $1, updated_at = NOW() WHERE id = $2', [status, tournamentId]);
+  await client.query('UPDATE tournaments SET status = $1, updated_at = NOW() WHERE id = $2', [status, tournamentId]);
 
   console.log(`[TournamentSync] Season ${season}: ${gameStats.completed}/${gameStats.total} games complete, status=${status}`);
   return { ...tourney, status };
@@ -2112,9 +2044,9 @@ async function syncTournamentFromESPN(season) {
  * into the R64 slot that had a NULL team_espn_id for that position.
  * Uses seed + region matching to find the correct R64 slot.
  */
-async function propagateFirstFourWinners(tournamentId) {
+async function propagateFirstFourWinners(tournamentId, connection = db) {
   // Get all completed First Four games with winner info
-  const ffGames = await db.getAll(
+  const { rows: ffGames } = await connection.query(
     `SELECT tg.*, tt1.seed as team1_seed, tt1.region_index as team1_region,
             tt2.seed as team2_seed, tt2.region_index as team2_region
      FROM tournament_games tg
@@ -2145,7 +2077,7 @@ async function propagateFirstFourWinners(tournamentId) {
     const isTeam2 = winnerSeed !== highSeed;
 
     const teamCol = isTeam2 ? 'team2_espn_id' : 'team1_espn_id';
-    const result = await db.run(
+    const result = await connection.query(
       `UPDATE tournament_games SET ${teamCol} = $1, updated_at = NOW()
        WHERE tournament_id = $2 AND slot_number = $3 AND (${teamCol} IS NULL OR ${teamCol} LIKE 'ff-%')`,
       [winnerId, tournamentId, slotNum]
@@ -2186,29 +2118,18 @@ async function refreshGameFromESPN(tournamentId, gameId) {
   const competitors = competition.competitors || [];
   if (competitors.length < 2) throw new Error('ESPN returned fewer than 2 competitors');
 
-  const comp1 = competitors[0];
-  const comp2 = competitors[1];
-  const statusType = competition.status?.type?.name || data?.header?.season?.type?.name;
-  const gameStatus = statusType === 'STATUS_FINAL' ? 'final'
-    : statusType === 'STATUS_IN_PROGRESS' ? 'in_progress'
-    : 'pending';
+  const statusType = tournamentStatus(competition.status?.type, competitors);
+  const gameStatus = statusType === 'STATUS_FINAL' ? 'final' : statusType === 'STATUS_IN_PROGRESS' ? 'in_progress' : 'pending';
 
-  // Match ESPN competitors to existing team1/team2 order in the database
-  // ESPN returns competitors in home/away order which may differ from bracket order
-  // Check for placeholder team IDs (negative values like -1, -2 used as placeholders)
-  const hasValidTeam1 = game.team1_espn_id && parseInt(game.team1_espn_id) > 0;
-  const hasValidTeam2 = game.team2_espn_id && parseInt(game.team2_espn_id) > 0;
-  const compA = hasValidTeam1 ? competitors.find(c => String(c.id) === String(game.team1_espn_id)) : null;
-  const compB = hasValidTeam2 ? competitors.find(c => String(c.id) === String(game.team2_espn_id)) : null;
-  // If teams don't match existing order (e.g. teams not yet set or placeholders), fall back to ESPN order
-  const team1Score = compA ? (compA.score != null ? parseInt(compA.score) : null)
-    : (comp1.score != null ? parseInt(comp1.score) : null);
-  const team2Score = compB ? (compB.score != null ? parseInt(compB.score) : null)
-    : (comp2.score != null ? parseInt(comp2.score) : null);
-  // Replace placeholder team IDs (negative values) with actual ESPN team IDs
-  const team1EspnId = hasValidTeam1 ? game.team1_espn_id : String(comp1.id);
-  const team2EspnId = hasValidTeam2 ? game.team2_espn_id : String(comp2.id);
-
+  // Keep the bracket order whenever either team matches the stored game.
+  const first = competitors.find(c => String(c.id) === game.team1_espn_id)
+    ?? competitors.find(c => String(c.id) !== game.team2_espn_id);
+  const second = competitors.find(c => c !== first);
+  if (!first?.id || !second?.id) throw new Error('Missing tournament team IDs');
+  const team1Score = scoreValue(first.score);
+  const team2Score = scoreValue(second.score);
+  const team1EspnId = String(first.id);
+  const team2EspnId = String(second.id);
   const winnerComp = competitors.find(c => c.winner);
   const loserComp = competitors.find(c => !c.winner);
   const winnerId = gameStatus === 'final' && winnerComp ? String(winnerComp.id) : null;
@@ -2230,10 +2151,12 @@ async function refreshGameFromESPN(tournamentId, gameId) {
       venue = $9, broadcast = $10, start_time = $11,
       completed_at = CASE WHEN $7 = 'final' AND completed_at IS NULL THEN NOW() ELSE completed_at END,
       updated_at = NOW()
-     WHERE tournament_id = $12 AND id = $13 RETURNING *`,
+     WHERE tournament_id = $12 AND id = $13 AND espn_event_id = $14
+       AND (status <> 'final' OR $7 = 'final') RETURNING *`,
     [team1EspnId, team2EspnId, team1Score, team2Score, winnerId, loserId,
-     gameStatus, statusDetail, venue, broadcast, startTime, tournamentId, gameId]
+     gameStatus, statusDetail, venue, broadcast, startTime, tournamentId, gameId, game.espn_event_id]
   );
+  if (!updated) return db.getOne('SELECT * FROM tournament_games WHERE tournament_id=$1 AND id=$2', [tournamentId,gameId]);
 
   // Dual-write to bracket_results if this is a bracket game (has slot_number)
   if (updated.slot_number && gameStatus === 'final' && winnerId) {
@@ -2252,17 +2175,12 @@ async function refreshGameFromESPN(tournamentId, gameId) {
     }
   }
 
-  // If game went final, mark the losing team as eliminated
-  if (gameStatus === 'final' && loserId) {
-    await db.run(
-      'UPDATE tournament_teams SET eliminated = true, updated_at = NOW() WHERE tournament_id = $1 AND espn_team_id = $2',
-      [tournamentId, loserId]
-    );
-    // Ensure winner is NOT eliminated (in case a previous bad result marked them)
-    await db.run(
-      'UPDATE tournament_teams SET eliminated = false, updated_at = NOW() WHERE tournament_id = $1 AND espn_team_id = $2',
-      [tournamentId, winnerId]
-    );
+  if (gameStatus === 'final') {
+    await db.run(`UPDATE tournament_teams tt SET eliminated = EXISTS (
+      SELECT 1 FROM tournament_games g WHERE g.tournament_id=tt.tournament_id
+      AND g.status='final' AND g.losing_team_espn_id=tt.espn_team_id
+    ), updated_at=NOW() WHERE tt.tournament_id=$1 AND tt.espn_team_id=ANY($2)`,
+    [tournamentId, [winnerId, loserId]]);
   }
 
   console.log(`[TournamentSync] Refreshed game ${gameId} (ESPN ${game.espn_event_id}): ${gameStatus} ${team1Score}-${team2Score}`);

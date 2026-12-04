@@ -114,7 +114,7 @@ ESPN only ever sees requests from the server — never from individual clients. 
 
 ### Backend: LiveScorePoller (`server/services/live-score-poller.js`)
 
-A server-side polling engine that manages independent polling loops per sport. It fetches the ESPN scoreboard, diffs against the previous snapshot, and pushes only changed games to connected clients via Socket.io.
+The API polls the NBA, MLB, NHL, and college basketball scoreboards while a local socket room has viewers. New subscribers receive the latest room snapshot. The last viewer leaving stops that sport’s poller.
 
 **Adaptive polling cadence:**
 
@@ -133,7 +133,7 @@ A server-side polling engine that manages independent polling loops per sport. I
 
 ### Client: Socket.io score updates (`client/src/hooks/useLiveScores.js`)
 
-Clients subscribe to a sport's room (`scores:{sportId}`) and receive `score-update` events pushed by the LiveScorePoller. This is purely event-driven — no client-side polling for the scoreboard. Updates are merged into React state so all game cards on the schedule page update in real time.
+Clients subscribe to a sport's room (`scores:{sportId}`) and receive `score-update` events pushed by the LiveScorePoller. Daily schedules also refresh over HTTP to pick up schedule changes and cover a disconnected socket. Updates are merged into React state so all game cards on the schedule page update in real time.
 
 ### Client: Gamecast polling (`client/src/pages/Schedule.jsx`)
 
@@ -326,6 +326,7 @@ Optional / feature-specific:
 
 # NCAAB bracket AI reports (Claude)
 # ANTHROPIC_API_KEY=...
+# ANTHROPIC_MODEL=claude-sonnet-5-5
 ```
 
 Copy from `server/.env.example` and fill in values.

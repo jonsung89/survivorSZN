@@ -8,7 +8,7 @@ const API_BASE = 'https://site.api.espn.com/apis/site/v2/sports/basketball/mens-
  * Parse ESPN summary response for NCAAB game details
  * Same basketball stats as NBA but linescores use 2 halves + OT instead of 4 quarters
  */
-function parseNCAABGameDetails(data) {
+function parseNCAABGameDetails(data, { compact = false } = {}) {
   const boxscore = data.boxscore;
   const header = data.header;
 
@@ -50,7 +50,7 @@ function parseNCAABGameDetails(data) {
   const playerStats = parsePlayerStats(boxscore);
 
   // --- Play-by-play data (for Gamecast / Shot Chart) ---
-  const plays = parsePlays(data);
+  const plays = compact ? undefined : parsePlays(data);
 
   return { leaders, scoringPlays, linescores, teamStats, winProbability, seasonAverages, playerStats, plays };
 }

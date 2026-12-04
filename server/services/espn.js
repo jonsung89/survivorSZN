@@ -8,7 +8,11 @@ const MAX_ENTRIES = 1200;
 
 async function fetchJson(url) {
   const response = await fetch(url, { signal: AbortSignal.timeout(8000) });
-  if (!response.ok) throw new Error(`ESPN returned HTTP ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(`ESPN returned HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
 }
 
@@ -57,6 +61,9 @@ function fetchScoreboard(url, ttl = 30000) {
         const data = await fetchJson(source);
         if (!Array.isArray(data?.events)) throw new Error('Missing scoreboard events');
         const params = new URL(url).searchParams;
+        const date = params.get('dates');
+        if (/^\d{8}$/.test(date) && data.events.length && /^\d{4}-\d{2}-\d{2}$/.test(data.day?.date) &&
+            data.day.date.replaceAll('-', '') !== date) throw new Error('Scoreboard is from a different date');
         if (source === url && params.has('dates') && !data.events.length) continue;
         // A cached default NFL feed can identify last year as the current season.
         if (!params.has('dates') && url.includes('/football/nfl/')) {
@@ -64,11 +71,15 @@ function fetchScoreboard(url, ttl = 30000) {
           const year = Number(data.leagues?.[0]?.season?.year ?? data.season?.year);
           if (now.getUTCMonth() >= 8 && year !== now.getUTCFullYear()) throw new Error('Outdated NFL season');
         }
+        const week = Number(params.get('week'));
+        // ESPN's CFP selector is a subset of bowl week 1, with its own week in the response header.
+        const playoffFilter = url.includes('/football/college-football/') && params.get('seasontype') === '3' && week === 999;
+        if (playoffFilter && Number(data.week?.number) !== week) throw new Error('Wrong college football playoff filter');
         if (params.has('week') && data.events.some(event =>
-          (event.week?.number && Number(event.week.number) !== Number(params.get('week'))) ||
+          (event.week?.number != null && Number(event.week.number) !== (playoffFilter ? 1 : week)) ||
           (event.season?.type && Number(event.season.type) !== Number(params.get('seasontype'))) ||
           (event.season?.year && Number(event.season.year) !== Number(params.get('dates')))
-        )) throw new Error('Scoreboard is from a different NFL week');
+        )) throw new Error('Scoreboard is from a different football week');
         if (data.events.some(event => {
           const status = event.competitions?.[0]?.status?.type || event.status?.type;
           return status?.name === 'STATUS_SCHEDULED' && Date.parse(event.date) < Date.now() - 6 * 3600000;
@@ -82,20 +93,36 @@ function fetchScoreboard(url, ttl = 30000) {
   });
 }
 
+// Display clients may opt into an explicitly delayed, same-date snapshot.
+async function readScheduleBoard(url, allowStale) {
+  const key = 'scoreboard:' + url;
+  try {
+    const data = await fetchScoreboard(url);
+    return { data, updatedAt: cache.get(key)?.timestamp ?? Date.now(), delayed: false };
+  } catch (error) {
+    const entry = cache.get(key);
+    if (!allowStale || !entry || Date.now() - entry.timestamp > 15 * 60000) throw error;
+    return { data: entry.data, updatedAt: entry.timestamp, delayed: true };
+  }
+}
+
 // Compare league calendar days, including the first and last day of the season.
 const leagueDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' });
+function seasonHasEnded(league, day) {
+  const start = Date.parse(league?.season?.startDate || league?.calendarStartDate);
+  if (Number.isFinite(start) && day < leagueDay.format(start)) return false;
+  const end = Date.parse(league?.season?.endDate || league?.calendarEndDate);
+  return Number(league?.season?.type?.type) === 4 || (Number.isFinite(end) && day > leagueDay.format(end));
+}
 function isOffseason(league, day) {
   const season = league?.season;
   const start = Date.parse(season?.startDate || league?.calendarStartDate);
-  const end = Date.parse(season?.endDate || league?.calendarEndDate);
-  return Number(season?.type?.type) === 4 ||
-    (Number.isFinite(start) && day < leagueDay.format(start)) ||
-    (Number.isFinite(end) && day > leagueDay.format(end));
+  return seasonHasEnded(league, day) || (Number.isFinite(start) && day < leagueDay.format(start));
 }
 
-function datedScoreboardUrl(apiBase, date, collegeBasketball) {
+function datedScoreboardUrl(apiBase, date, sport) {
   return apiBase + '/scoreboard?dates=' + date.replaceAll('-', '') +
-    (collegeBasketball ? '&groups=50&limit=500' : '');
+    (sport === 'ncaab' ? '&groups=50&limit=500' : sport === 'ncaaf' ? '&groups=80&limit=200' : '');
 }
 
 function clearCache() {
@@ -139,4 +166,45 @@ const parseBoxscoreSeasonStats = (boxscore) => {
   };
 };
 
-module.exports = { fetchWithCache, fetchScoreboard, datedScoreboardUrl, isOffseason, clearCache, parseBoxscoreSeasonStats };
+function recentGameLocation(event) {
+  const marker = typeof event.atVs === 'string' ? event.atVs.trim().toLowerCase() : '';
+  if (event.neutralSite === true || ['n', 'neutral', 'neutral site'].includes(marker)) return 'neutral';
+  if (marker === 'vs' || marker === 'vs.') return 'vs';
+  if (marker === '@' || marker === 'at') return '@';
+  if (event.atHome === true) return 'vs';
+  if (event.atHome === false) return '@';
+  return null;
+}
+
+function parseLastFiveGames(summary, opponentRecords, opponentRanks) {
+  if (!Array.isArray(summary.lastFiveGames) || !summary.lastFiveGames.length) return null;
+  // College standings include school labels. Pro standings often contain ambiguous city names.
+  const schools = new Map();
+  if (['college-football', 'mens-college-basketball'].includes(summary.header?.league?.slug)) {
+    for (const group of summary.standings?.groups || []) {
+      for (const row of group.standings?.entries || []) {
+        if (row.id && typeof row.team === 'string' && row.team.trim()) schools.set(String(row.id), row.team.trim());
+      }
+    }
+  }
+  const lastFiveGames = {};
+  for (const teamData of summary.lastFiveGames) {
+    const teamAbbr = teamData?.team?.abbreviation;
+    if (!teamAbbr || !Array.isArray(teamData.events)) continue;
+    lastFiveGames[teamAbbr] = teamData.events.filter(Boolean).map(e => ({
+      date: e.gameDate,
+      result: e.gameResult,
+      opponent: e.opponent?.abbreviation || '?',
+      opponentName: e.opponent?.displayName || e.opponent?.shortDisplayName || e.opponent?.abbreviation || '?',
+      opponentShortName: e.opponent?.shortDisplayName || schools.get(String(e.opponent?.id)) || null,
+      opponentLogo: e.opponent?.logo || null,
+      opponentRank: opponentRanks?.get(e.id + ':' + e.opponent?.id) ?? null,
+      opponentRecord: opponentRecords?.get(String(e.opponent?.id)) || null,
+      score: e.score,
+      atVs: recentGameLocation(e)
+    }));
+  }
+  return lastFiveGames;
+}
+
+module.exports = { parseLastFiveGames, readScheduleBoard, fetchWithCache, fetchScoreboard, datedScoreboardUrl, isOffseason, seasonHasEnded, clearCache, parseBoxscoreSeasonStats };

@@ -101,7 +101,8 @@ class BaseSportProvider {
 
   /** Check if a season has concluded */
   async isSeasonOver(season) {
-    return false;
+    const calendar = await this.getCurrentSeason();
+    return Number(season) < calendar.season || (Number(season) === calendar.season && calendar.seasonEnded === true);
   }
 
   /** Clear cached data */

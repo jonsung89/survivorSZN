@@ -1,3 +1,4 @@
+import { socketOrigin } from '../api';
 import { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import { io as socketIO } from 'socket.io-client';
 
@@ -18,24 +19,8 @@ export function ScoresSocketProvider({ children }) {
   useEffect(() => {
     mountedRef.current = true;
 
-    // Determine socket URL
-    let socketUrl = 'http://localhost:3001';
-    const apiUrl = import.meta.env.VITE_API_URL;
-    if (apiUrl) {
-      try {
-        if (apiUrl.startsWith('http')) {
-          const url = new URL(apiUrl);
-          socketUrl = url.origin;
-        } else if (apiUrl.startsWith('/')) {
-          socketUrl = window.location.origin;
-        }
-      } catch (e) {
-        console.warn('Could not parse API URL for scores socket:', apiUrl);
-      }
-    }
-
     // Connect to the public /scores namespace (no auth needed)
-    const newSocket = socketIO(`${socketUrl}/scores`, {
+    const newSocket = socketIO(`${socketOrigin}/scores`, {
       transports: ['websocket', 'polling'],
     });
 
@@ -69,7 +54,7 @@ export function ScoresSocketProvider({ children }) {
 
   const subscribeScores = useCallback((sportId) => {
     if (socket && connected) {
-      socket.emit('subscribe-scores', sportId);
+      socket.emit('subscribe-scores', sportId, { compact: true });
     }
   }, [socket, connected]);
 

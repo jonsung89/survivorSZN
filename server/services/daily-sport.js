@@ -1,7 +1,9 @@
 // Daily Sport Factory - Creates a service for any date-based ESPN sport
 // All ESPN sports follow the same API patterns for scoreboard, teams, and summary endpoints
 
-const { fetchWithCache, fetchScoreboard, datedScoreboardUrl, isOffseason } = require('./espn');
+const { parseLastFiveGames, fetchWithCache, fetchScoreboard, datedScoreboardUrl, isOffseason, seasonHasEnded } = require('./espn');
+
+const { getRecentOpponentRanks } = require('./recent-opponent-ranks');
 
 const TEAMS_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
 const GAME_DETAILS_CACHE_TTL = 2 * 60 * 1000; // 2 minutes
@@ -122,18 +124,18 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
       data.events.some(event => (event.competitions?.[0]?.status?.type || event.status?.type)?.name === 'STATUS_SCHEDULED')
       ? feedDay : null;
     return { season: season.year, seasonType: season.type.type, date: feedDay || today,
-      isOffseason: offseason, nextGameDate };
+      isOffseason: offseason, seasonEnded: seasonHasEnded(data.leagues[0], today), nextGameDate };
   };
 
   /**
    * Get schedule for a specific date
    * @param {string} dateStr - Date in YYYY-MM-DD format
    */
-  const getScheduleByDate = async (dateStr, { cacheTtl } = {}) => {
+  const getScheduleByDate = async (dateStr, { cacheTtl, scoresOnly = false, scoreboard } = {}) => {
     try {
-      const url = datedScoreboardUrl(apiBase, dateStr, sportName === 'NCAAB');
+      const url = datedScoreboardUrl(apiBase, dateStr, sportName.toLowerCase());
       console.log(`[${sportName}] Fetching schedule for ${dateStr}: ${url}`);
-      const data = await fetchScoreboard(url, cacheTtl);
+      const data = scoreboard ?? await fetchScoreboard(url, cacheTtl);
 
       if (!data.events.length) {
         console.log(`[${sportName}] No events found for ${dateStr}`);
@@ -142,7 +144,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
 
       console.log(`[${sportName}] Found ${data.events.length} games for ${dateStr}`);
       const season = data.events[0].season?.year || data.leagues?.[0]?.season?.year;
-      const standingsRanksMap = season ? await getStandingsRankMaps(season) : new Map();
+      const standingsRanksMap = season && !scoresOnly ? await getStandingsRankMaps(season) : new Map();
 
       // Fetch lightweight per-team context once (standing summary, etc.)
       const uniqueTeamIds = [
@@ -155,7 +157,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
         ),
       ];
       const teamContextEntries = await Promise.all(
-        (sportName === 'NCAAB' ? [] : uniqueTeamIds).map(async (teamId) => {
+        (scoresOnly || sportName === 'NCAAB' ? [] : uniqueTeamIds).map(async (teamId) => {
           try {
             const teamData = await fetchWithCache(
               `${apiBase}/teams/${teamId}`,
@@ -288,7 +290,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
           competitionType: competition?.type?.abbreviation || null
         };
       });
-      teamRankSnapshotCache = nextRankSnapshot;
+      if (!scoresOnly) teamRankSnapshotCache = nextRankSnapshot;
       return games;
     } catch (error) {
       throw error;
@@ -338,7 +340,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
         return null;
       }
 
-      const sportResult = parseGameDetails(data);
+      const sportResult = parseGameDetails(data, options);
 
       // --- Parse common data from ESPN summary (shared across all daily sports) ---
 
@@ -376,49 +378,38 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
         const l5 = data.lastFiveGames || [];
         if (l5.length > 0) {
           // Collect unique opponent IDs to fetch their records
-          const opponentIds = new Set();
-          for (const teamData of l5) {
-            for (const e of (teamData.events || [])) {
-              if (e.opponent?.id) opponentIds.add(String(e.opponent.id));
-            }
-          }
-
-          // Fetch opponent records in parallel (cached for 6 hours)
-          const opponentRecordEntries = await Promise.all(
-            [...opponentIds].map(async (oppId) => {
-              try {
-                const oppData = await fetchWithCache(
-                  `${apiBase}/teams/${oppId}`,
-                  TEAM_CONTEXT_CACHE_TTL
-                );
-                const records = oppData?.team?.record?.items || [];
-                const overall = records.find(r => {
-                  const type = (r.type || r.name || '').toLowerCase();
-                  return type.includes('total') || type.includes('overall') || type === '';
-                });
-                return [oppId, overall?.summary || records[0]?.summary || null];
-              } catch {
-                return [oppId, null];
+          let opponentRecordMap;
+          if (!options.compact) {
+            const opponentIds = new Set();
+            for (const teamData of l5) {
+              for (const e of (teamData.events || [])) {
+                if (e.opponent?.id) opponentIds.add(String(e.opponent.id));
               }
-            })
-          );
-          const opponentRecordMap = new Map(opponentRecordEntries);
+            }
 
-          lastFiveGames = {};
-          for (const teamData of l5) {
-            const teamAbbr = teamData.team?.abbreviation;
-            if (!teamAbbr) continue;
-            lastFiveGames[teamAbbr] = (teamData.events || []).map(e => ({
-              date: e.gameDate,
-              result: e.gameResult, // W, L, T
-              opponent: e.opponent?.abbreviation || '?',
-              opponentName: e.opponent?.displayName || e.opponent?.shortDisplayName || e.opponent?.abbreviation || '?',
-              opponentLogo: e.opponent?.logo || null,
-              opponentRecord: e.opponent?.id ? (opponentRecordMap.get(String(e.opponent.id)) || null) : null,
-              score: e.score,
-              atVs: e.atVs || (e.atHome === true ? 'vs' : e.atHome === false ? '@' : '@')
-            }));
+            // Fetch opponent records in parallel (cached for 6 hours)
+            const opponentRecordEntries = await Promise.all(
+              [...opponentIds].map(async (oppId) => {
+                try {
+                  const oppData = await fetchWithCache(
+                    `${apiBase}/teams/${oppId}`,
+                    TEAM_CONTEXT_CACHE_TTL
+                  );
+                  const records = oppData?.team?.record?.items || [];
+                  const overall = records.find(r => {
+                    const type = (r.type || r.name || '').toLowerCase();
+                    return type.includes('total') || type.includes('overall') || type === '';
+                  });
+                  return [oppId, overall?.summary || records[0]?.summary || null];
+                } catch {
+                  return [oppId, null];
+                }
+              })
+            );
+            opponentRecordMap = new Map(opponentRecordEntries);
           }
+          const opponentRanks = await getRecentOpponentRanks(data, apiBase);
+          lastFiveGames = parseLastFiveGames(data, opponentRecordMap, opponentRanks);
         }
       } catch (e) { /* ignore */ }
 
@@ -680,37 +671,33 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
    * then returns the requested stat sorted by ESPN's rank.
    */
   const LEAGUE_RANKINGS_CACHE_TTL = 60 * 60 * 1000; // 1 hour
-  let leagueRankingsCache = null;
-  let leagueRankingsCacheTime = 0;
+  let rankingsBatch;
+
+  async function getRankingEntries(year) {
+    if (rankingsBatch?.year === year && Date.now() - rankingsBatch.created < LEAGUE_RANKINGS_CACHE_TTL) {
+      return rankingsBatch.entries;
+    }
+    const entries = (async () => {
+      const teams = await getTeams();
+      if (!teams.length) throw new Error('Rankings team list unavailable');
+      return Promise.all(teams.map(async team => {
+        const stats = await fetchWithCache(`${apiBase}/teams/${team.id}/statistics?season=${year}`, 30 * 60000);
+        return { team, statsMap: flattenStats(stats) };
+      }));
+    })();
+    rankingsBatch = { year, created: Date.now(), entries };
+    try {
+      return await entries;
+    } catch (error) {
+      if (rankingsBatch?.entries === entries) rankingsBatch = null;
+      throw error;
+    }
+  }
 
   const getLeagueStatRankings = async (statKey) => {
     try {
-      // Fetch ALL teams' stats (cached as a batch for 1 hour)
-      if (!leagueRankingsCache || Date.now() - leagueRankingsCacheTime > LEAGUE_RANKINGS_CACHE_TTL) {
-        const season = await getCurrentSeason();
-        const year = season.season;
-        const teams = await getTeams();
-
-        console.log(`[${sportName}] Fetching league rankings for ${teams.length} teams...`);
-
-        const results = await Promise.all(
-          teams.map(async (team) => {
-            try {
-              const statsData = await fetchWithCache(
-                `${apiBase}/teams/${team.id}/statistics?season=${year}`,
-                30 * 60 * 1000
-              );
-              return { team, statsMap: flattenStats(statsData) };
-            } catch {
-              return null;
-            }
-          })
-        );
-
-        leagueRankingsCache = results.filter(Boolean);
-        leagueRankingsCacheTime = Date.now();
-        console.log(`[${sportName}] League rankings cached for ${leagueRankingsCache.length} teams`);
-      }
+      const { season: year } = await getCurrentSeason();
+      const entries = await getRankingEntries(year);
 
       // Stats where a lower value is better (defensive/error metrics)
       const lowerIsBetterStats = new Set([
@@ -750,10 +737,8 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
 
       // Extract the requested stat from cached data
       if (statKey === 'avgPointsAgainst') {
-        const missingComputedStat = leagueRankingsCache.some(({ statsMap }) => !getStatFromMap(statsMap, 'avgPointsAgainst'));
+        const missingComputedStat = entries.some(({ statsMap }) => !getStatFromMap(statsMap, 'avgPointsAgainst'));
         if (missingComputedStat) {
-          const season = await getCurrentSeason();
-          const year = season.season;
 
           const parseScore = (competitor) => {
             if (!competitor?.score && competitor?.score !== 0) return null;
@@ -766,8 +751,8 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
             return Number.isNaN(n) ? null : n;
           };
 
-          const enriched = await Promise.all(
-            leagueRankingsCache.map(async (entry) => {
+          await Promise.all(
+            entries.map(async (entry) => {
               const teamId = String(entry.team?.id || '');
               if (!teamId) return entry;
               try {
@@ -807,16 +792,12 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
             })
           );
 
-          leagueRankingsCache = enriched;
-          leagueRankingsCacheTime = Date.now();
         }
       }
 
       if (statKey === 'errors') {
-        const missingComputedStat = leagueRankingsCache.some(({ statsMap }) => !getStatFromMap(statsMap, 'errors'));
+        const missingComputedStat = entries.some(({ statsMap }) => !getStatFromMap(statsMap, 'errors'));
         if (missingComputedStat) {
-          const season = await getCurrentSeason();
-          const year = season.season;
 
           const parseErrors = (competitor) => {
             const raw = competitor?.errors;
@@ -824,8 +805,8 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
             return Number.isNaN(n) ? null : n;
           };
 
-          const enriched = await Promise.all(
-            leagueRankingsCache.map(async (entry) => {
+          await Promise.all(
+            entries.map(async (entry) => {
               const teamId = String(entry.team?.id || '');
               if (!teamId) return entry;
               try {
@@ -863,12 +844,10 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
             })
           );
 
-          leagueRankingsCache = enriched;
-          leagueRankingsCacheTime = Date.now();
         }
       }
 
-      const rankings = leagueRankingsCache
+      const rankings = entries
         .map(({ team, statsMap }) => {
           const stat = getStatFromMap(statsMap, statKey);
           if (!stat) return null;
@@ -942,7 +921,7 @@ function createDailySportService({ apiBase, sportName, parseGameDetails, teamSta
       return rankings;
     } catch (error) {
       console.error(`[${sportName}] getLeagueStatRankings error:`, error.message);
-      return null;
+      throw error;
     }
   };
 

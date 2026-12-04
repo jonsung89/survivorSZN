@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useScoresSocket } from '../context/ScoresSocketContext';
 
 /**
@@ -23,12 +23,8 @@ export default function useLiveScores(sportId, dateStr, initialGames) {
   const [isDelayed, setIsDelayed] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
 
-  // Track the latest initialGames so we can reset when the REST fetch changes
-  const initialGamesRef = useRef(initialGames);
-
   // Reset games when initialGames changes (e.g. sport/date switch triggers new REST fetch)
   useEffect(() => {
-    initialGamesRef.current = initialGames;
     setGames(initialGames || []);
     setIsDelayed(false);
     setLastUpdated(null);
@@ -55,7 +51,12 @@ export default function useLiveScores(sportId, dateStr, initialGames) {
             existing.homeTeam?.score !== updatedGame.homeTeam?.score ||
             existing.awayTeam?.score !== updatedGame.awayTeam?.score
           ) {
-            gameMap.set(updatedGame.id, updatedGame);
+            gameMap.set(updatedGame.id, {
+              ...existing, status: updatedGame.status, statusDetail: updatedGame.statusDetail,
+              clock: updatedGame.clock, period: updatedGame.period, completed: updatedGame.completed,
+              homeTeam: existing.homeTeam && { ...existing.homeTeam, score: updatedGame.homeTeam?.score },
+              awayTeam: existing.awayTeam && { ...existing.awayTeam, score: updatedGame.awayTeam?.score },
+            });
             hasChanges = true;
           }
         }
@@ -74,7 +75,7 @@ export default function useLiveScores(sportId, dateStr, initialGames) {
     subscribeScores(sportId);
 
     const handleScoreUpdate = (data) => {
-      if (data.sport !== sportId) return;
+      if (data.sport !== sportId || (data.dates && !data.dates.includes(dateStr))) return;
 
       setIsDelayed(data.delayed || false);
       setLastUpdated(data.timestamp);
@@ -91,19 +92,7 @@ export default function useLiveScores(sportId, dateStr, initialGames) {
       socket.off('score-update', handleScoreUpdate);
       unsubscribeScores(sportId);
     };
-  }, [sportId, socket, connected, subscribeScores, unsubscribeScores, mergeUpdates]);
-
-  // Re-subscribe when socket reconnects
-  useEffect(() => {
-    if (!sportId || !socket) return;
-
-    const handleReconnect = () => {
-      subscribeScores(sportId);
-    };
-
-    socket.on('connect', handleReconnect);
-    return () => socket.off('connect', handleReconnect);
-  }, [sportId, socket, subscribeScores]);
+  }, [sportId, dateStr, socket, connected, subscribeScores, unsubscribeScores, mergeUpdates]);
 
   // Compute isLive from current games
   const isLive = games.some(g =>
@@ -115,7 +104,7 @@ export default function useLiveScores(sportId, dateStr, initialGames) {
   );
 
   // Auto-updating when socket is connected and there are live games
-  const isAutoUpdating = connected && lastUpdated !== null;
+  const isAutoUpdating = connected && isLive && !isDelayed && lastUpdated !== null;
 
   return { games, isLive, isDelayed, lastUpdated, isAutoUpdating };
 }

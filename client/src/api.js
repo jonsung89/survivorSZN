@@ -3,6 +3,8 @@ import { signOut as firebaseSignOut } from 'firebase/auth';
 
 const API_URL = import.meta.env.VITE_API_URL || '/api';
 
+export const socketOrigin = new URL(API_URL, window.location.origin).origin;
+
 // Get token from localStorage
 const getToken = () => localStorage.getItem('token');
 
@@ -205,8 +207,8 @@ export const nflAPI = {
     return res.json();
   },
 
-  getGameDetails: async (gameId) => {
-    const res = await fetch(`${API_URL}/nfl/game/${gameId}`);
+  getGameDetails: async (gameId, { live = false, signal } = {}) => {
+    const res = await fetch(`${API_URL}/nfl/game/${gameId}${live ? '?live=1' : ''}`, { signal });
     return res.json();
   },
 
@@ -239,8 +241,16 @@ export const nflAPI = {
 
 // Schedule API (multi-sport)
 export const scheduleAPI = {
+  getFootballWeek: async (query, signal) => {
+    const params = new URLSearchParams(query);
+    params.set('allowStale', '1');
+    const res = await fetch(`${API_URL}/schedule/ncaaf/week?${params}`, { signal });
+    if (!res.ok) throw new Error('College football schedule unavailable');
+    return res.json();
+  },
+
   getOverview: async (date, signal) => {
-    const res = await fetch(`${API_URL}/schedule/overview/${date}`, { signal });
+    const res = await fetch(`${API_URL}/schedule/overview/${date}?allowStale=1&include=ncaaf`, { signal });
     if (!res.ok) throw new Error('Schedule unavailable');
     return res.json();
   },
@@ -251,15 +261,18 @@ export const scheduleAPI = {
     return res.json();
   },
 
-  getScheduleByDate: async (sport, date) => {
-    const res = await fetch(`${API_URL}/schedule/${sport}/date/${date}`);
+  getScheduleByDate: async (sport, date, { allowStale = false, signal } = {}) => {
+    const res = await fetch(`${API_URL}/schedule/${sport}/date/${date}${allowStale ? '?allowStale=1' : ''}`, { signal });
     if (!res.ok) throw new Error('Schedule unavailable');
     return res.json();
   },
 
-  getGameDetails: async (sport, gameId, options = {}) => {
-    const params = options.live ? '?live=1' : '';
-    const res = await fetch(`${API_URL}/schedule/${sport}/game/${gameId}${params}`);
+  getGameDetails: async (sport, gameId, { live, compact, signal } = {}) => {
+    const params = new URLSearchParams();
+    if (live) params.set('live', '1');
+    if (compact) params.set('compact', '1');
+    const query = params.size ? '?' + params : '';
+    const res = await fetch(`${API_URL}/schedule/${sport}/game/${gameId}${query}`, { signal });
     return res.json();
   },
 

@@ -1,7 +1,7 @@
 // Daily AI Recap Service
 // Gathers tournament data and generates fun daily recaps via Claude API
 
-const Anthropic = require('@anthropic-ai/sdk');
+const { generateReportText } = require('./report-text');
 const { db } = require('../db/supabase');
 const { calculateBracketScore, getSlotRound, getRegionForSlot, ROUND_BOUNDARIES, SEED_MATCHUPS } = require('../utils/bracket-slots');
 const ncaabProvider = require('./ncaab');
@@ -281,12 +281,6 @@ async function gatherRecapData(tournamentId, leagueId, recapDate) {
  * Generate a recap using Claude API.
  */
 async function generateRecap(data, customPrompt) {
-  const dotenvResult = require('dotenv').config({ path: require('path').resolve(__dirname, '../../.env') });
-  const apiKey = dotenvResult.parsed?.ANTHROPIC_API_KEY || process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error('ANTHROPIC_API_KEY not configured');
-
-  const client = new Anthropic({ apiKey });
-
   // Build the data summary for the prompt
   const gamesSummary = data.games.map(g => {
     const winner = g.winning_team_espn_id === g.team1_espn_id;
@@ -548,18 +542,13 @@ CRITICAL SECTION BOUNDARIES — READ THIS CAREFULLY:
 ADDITIONAL INSTRUCTIONS FROM THE LEAGUE ADMIN (follow these carefully):
 ${customPrompt}` : ''}`;
 
-  const message = await client.messages.create({
-    model: 'claude-sonnet-4-20250514',
-    max_tokens: 4096,
-    messages: [{ role: 'user', content: prompt }],
-  });
-
-  const fullResponse = message.content?.[0]?.text || '';
+  const fullResponse = await generateReportText(prompt, 4096);
   const parts = fullResponse.split('===SEPARATOR===');
   const tldr = (parts[0] || '').trim().replace(/^#+\s*(TL;?DR:?\s*)/i, '');
   const membersTab = (parts[1] || '').trim();
   const gamesTab = (parts[2] || '').trim();
   const todayTab = (parts[3] || '').trim();
+  if (![tldr, membersTab, gamesTab, todayTab].every(Boolean)) throw new Error('Incomplete daily recap');
   // Combine for full_recap (backwards compat)
   const fullRecap = [membersTab, gamesTab, todayTab].filter(Boolean).join('\n\n---\n\n');
 

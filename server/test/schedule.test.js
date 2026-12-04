@@ -141,7 +141,7 @@ test('six cold NBA rankings share team lookups and bound concurrent upstream req
 test('live score poller preserves games during an outage and broadcasts recovery with identical scores', async () => {
   const Poller = require('../services/live-score-poller');
   const updates = [];
-  const io = { to: () => ({ emit: (_, data) => updates.push(data) }) };
+  const io = { adapter: { rooms: new Map() }, to: () => ({ except() { return this; }, emit: (_, data) => updates.push(data) }) };
   const poller = new Poller(io, ['nba']);
   poller.running = true;
   poller._getPollingDates = () => ['2026-12-02'];
@@ -247,4 +247,247 @@ test('Today cards report the overall and venue records and only real college top
   assert.equal(ncaa.away.rank, null);
   assert.equal(ncaa.away.venueRecord, null);
   assert.ok(calls.every(url => new URL(url).pathname.endsWith('/scoreboard')));
+});
+
+test('dated scoreboards reject a mismatched feed day, and Today postseason links use the playoff week', async () => {
+  response = url => {
+    const game = event('STATUS_FINAL', '2027-01-16T22:00Z');
+    game.week = { number: 1 };
+    game.season = { year: 2026, type: 3 };
+    const wrong = url.hostname === 'site.api.espn.com';
+    return { day: { date: wrong ? '2027-01-15' : '2027-01-16' }, events: [{ ...game, id: wrong ? 'old' : '42' }] };
+  };
+  const { data } = await get('/schedule/overview/2027-01-16');
+  const games = data.leagues.find(l => l.sport === 'nfl').games;
+  assert.deepEqual(games.map(g => [g.id, g.week, g.seasonType, g.season]), [['42', 1, 3, 2026]]);
+});
+
+test('daily leagues use the feed calendar for season completion and distinguish the next preseason', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-11-02T12:00Z') });
+  response = () => ({ events: [], leagues: [{ season: { year: 2027, type: { type: 3 },
+    startDate: '2027-02-19T12:00Z', endDate: '2027-11-05T12:00Z' } }] });
+  const mlb = getProvider('mlb');
+  assert.equal(await mlb.isSeasonOver(2027), false);
+  t.mock.timers.setTime(Date.parse('2027-11-06T12:00Z'));
+  assert.equal(await mlb.isSeasonOver(2027), true);
+  espn.clearCache();
+  response = () => ({ events: [], leagues: [{ season: { year: 2028, type: { type: 2 },
+    startDate: '2028-02-19T12:00Z', endDate: '2028-11-05T12:00Z' } }] });
+  assert.equal(await mlb.isSeasonOver(2028), false);
+  assert.equal(await mlb.isSeasonOver(2027), true);
+});
+
+test('display clients can read a recent dated snapshot through an outage and recover, while fresh-only reads fail', async () => {
+  let score = '3';
+  const feed = () => {
+    const game = event('STATUS_IN_PROGRESS', '2026-12-03T22:00Z');
+    game.competitions[0].competitors = [{ homeAway: 'home', team: { id: '1' }, score }];
+    return { events: [game] };
+  };
+  const path = '/schedule/ncaab/date/2026-12-03';
+  const overview = '/schedule/overview/2026-12-03?allowStale=1';
+  response = feed;
+  const first = (await get(path + '?allowStale=1')).data;
+  await get(overview);
+  clock += 60000;
+  response = () => { throw Error('outage'); };
+  const retained = (await get(path + '?allowStale=1')).data;
+  assert.equal(retained.delayed, true);
+  assert.equal(retained.updatedAt, first.updatedAt);
+  assert.equal(retained.games[0].homeTeam.score, 3);
+  assert.equal((await get(overview)).data.leagues.find(l => l.sport === 'ncaab').delayed, true);
+  assert.equal((await get(path)).status, 503);
+  assert.equal((await get('/schedule/ncaab/date/2026-12-04?allowStale=1')).status, 503);
+  clock += 16 * 60000;
+  assert.equal((await get(path + '?allowStale=1')).status, 503);
+  response = feed;
+  score = '5';
+  const fresh = (await get(path + '?allowStale=1')).data;
+  assert.equal(fresh.delayed, false);
+  assert.equal(fresh.games[0].homeTeam.score, 5);
+});
+
+test('NFL live Gamecast bypasses the two-minute detail cache and coalesces overlapping reads', async () => {
+  response = () => ({ header: { competitions: [] } });
+  await get('/nfl/game/1234');
+  clock += 7000;
+  await Promise.all([get('/nfl/game/1234?live=1'), get('/nfl/game/1234?live=1')]);
+  assert.equal(calls.filter(url => url.includes('/summary?event=1234')).length, 2);
+});
+
+test('rankings recover when a failed team list is restored on the next read', async () => {
+  let offline = true;
+  response = url => {
+    if (url.pathname.endsWith('/scoreboard')) return { events: [], leagues: [{ season: { year: 2027, type: { type: 2 } } }] };
+    if (url.pathname.endsWith('/teams')) {
+      if (offline) throw Error('team list offline');
+      return { sports: [{ leagues: [{ teams: [{ team: { id: '1', displayName: 'Local team' } }] }] }] };
+    }
+    return { results: { stats: { categories: [{ stats: [{ name: 'goals', value: 9, displayValue: '9' }] }] } } };
+  };
+  const path = '/schedule/nhl/rankings/goals';
+  assert.equal((await get(path)).status, 503);
+  offline = false;
+  const { status, data } = await get(path);
+  assert.equal(status, 200);
+  assert.equal(data.rankings.length, 1);
+});
+
+test('compact basketball details omit Gamecast and opponent fetches while the full card still includes both', async () => {
+  response = url => url.pathname.endsWith('/summary')
+    ? { plays: [{ id: '9', text: 'Free throw' }], lastFiveGames: [{ team: { abbreviation: 'BUF' },
+        events: [{ gameResult: 'W', opponent: { id: '9', abbreviation: 'BOS' }, score: '2-1' }] }] }
+    : { team: { record: { items: [{ type: 'total', summary: '10-4' }] } } };
+  for (const sport of ['ncaab', 'nba']) {
+    const path = '/schedule/' + sport + '/game/42';
+    const start = calls.length;
+    for (const [index, compact] of [true, false, true].entries()) {
+      const r = await get(path + (compact ? '?compact=1' : ''));
+      assert.equal(r.status, 200);
+      if (index === 0) {
+        assert.equal(calls.length - start, 1);
+        assert.match(calls[start], /\/summary\?event=42$/);
+      }
+      assert.equal(r.data.plays?.[0]?.text, compact ? undefined : 'Free throw');
+      assert.equal(r.data.lastFiveGames.BUF[0].opponentRecord, compact ? null : '10-4');
+    }
+  }
+  assert.equal(calls.filter(url => url.includes('/teams/')).length, 2);
+  assert.equal(calls.filter(url => url.includes('/summary')).length, 2);
+});
+
+test('compact and full recent games preserve unknown and neutral sites and get college names from the same summary', async () => {
+  response = url => {
+    if (!url.pathname.endsWith('/summary')) return {};
+    return {
+      header: { id: '42', league: { slug: 'college-football' }, competitions: [{ status: { type: { state: 'pre' } } }] },
+      standings: { groups: [{ standings: { entries: [{ id: '36', team: 'Colorado State' }] } }] },
+      lastFiveGames: [{ team: { id: '68', abbreviation: 'BOIS' }, events: [
+        { neutralSite: true, atVs: 'vs', opponent: { id: '36', abbreviation: 'CSU', displayName: 'Colorado State Rams' } },
+        { atVs: '@', opponent: { shortDisplayName: 'Oregon State' } },
+        { atHome: true }, { homeTeamId: '68', awayTeamId: '21' }, { atVs: 'N' }
+      ] }]
+    };
+  };
+  for (const path of ['/schedule/ncaaf/game/42?compact=1', '/schedule/ncaaf/game/42']) {
+    const { status, data } = await get(path);
+    assert.equal(status, 200);
+    const games = data.lastFiveGames.BOIS;
+    assert.deepEqual(games.map(g => g.atVs), ['neutral','@','vs',null,'neutral']);
+    assert.deepEqual([games[0].opponentName, games[0].opponentShortName, games[1].opponentShortName, games[2].opponentShortName],
+      ['Colorado State Rams', 'Colorado State', 'Oregon State', null]);
+  }
+  assert.equal(calls.length, 1);
+});
+
+test('NFL expanded matchup includes recent form from its cached summary and retains the full opponent name', async () => {
+  response = () => ({
+    header: { league: { slug: 'nfl' } },
+    standings: { groups: [{ standings: { entries: [{ id: '24', team: 'Los Angeles' }] } }] },
+    lastFiveGames: [{ team: { abbreviation: 'KC' }, events: [{ atHome: false, gameResult: 'L', score: '20-17',
+      opponent: { id: '24', abbreviation: 'LAC', displayName: 'Los Angeles Chargers' } }] }]
+  });
+  const { status, data } = await get('/nfl/game/42');
+  assert.equal(status, 200);
+  const [game] = data.lastFiveGames.KC;
+  assert.deepEqual([game.atVs, game.opponentName, game.opponentShortName, game.result, game.score],
+    ['@','Los Angeles Chargers',null,'L','20-17']);
+  assert.equal(calls.length,1);
+});
+
+test('football history uses each opponent rank at kickoff and never promotes today’s poll or a CFP seed', async () => {
+  response = () => ({
+    header: { id: '42', league: { slug:'college-football' }, week: 14, season:{year:2026,type:2},
+      competitions:[{date:'2026-12-05T21:00Z',status:{type:{state:'pre'}}}] },
+    lastFiveGames: [
+      {team:{id:'1',abbreviation:'TEX'},events:[
+        {id:'101',week:10,gameDate:'2026-11-07T18:00Z',opponent:{id:'9',abbreviation:'MIZ',curatedRank:{current:18}}},
+        {id:'102',week:11,gameDate:'2026-11-14T18:00Z',opponent:{id:'10',curatedRank:{current:99}}},
+        {id:'103',week:1,gameDate:'2026-01-02T18:00Z',opponent:{id:'11',curatedRank:{current:3}}}
+      ]},
+      {team:{id:'2',abbreviation:'UGA'},events:[
+        {id:'104',week:11,gameDate:'2026-11-14T18:00Z',opponent:{id:'9',abbreviation:'MIZ',curatedRank:{current:22}}}
+      ]}
+    ],
+    standings:{groups:[{standings:{entries:[{id:'9',rank:7,team:'Missouri'}]}}]}
+  });
+  const {data,status} = await get('/schedule/ncaaf/game/42?compact=1');
+  assert.equal(status,200);
+  assert.deepEqual(data.lastFiveGames.TEX.map(e=>e.opponentRank),[18,null,null]);
+  assert.deepEqual(data.lastFiveGames.UGA.map(e=>e.opponentRank),[22]);
+  assert.equal(calls.length,1);
+});
+
+test('basketball history joins cached team schedules by game, opponents and season and excludes postseason seeds', async () => {
+  const rows=[['100','8'],['101','9'],['102','11'],['103','12'],['104','13']];
+  const history=rows.map(([id,opponent])=>({id,opponent:{id:opponent,curatedRank:{current:2}}}));
+  function summary(){return {
+    header:{league:{slug:'mens-college-basketball'},season:{year:2027,type:2},competitions:[{
+      date:'2026-12-05T02:00Z',status:{type:{state:'pre'}},competitors:[{team:{id:'150'}},{team:{id:'108'}}]}]},
+    lastFiveGames:[{team:{id:'150',abbreviation:'DUKE'},events:history},
+      {team:{id:'108',abbreviation:'HARV'},events:[{id:'201',opponent:{id:'555'}}]}]
+  };}
+  response = async url => {
+    if (url.pathname.endsWith('/summary')) return summary();
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(url.searchParams.get('season'),'2027');
+    if (url.pathname.includes('/108/')) throw Error('History feed unavailable for one team');
+    return {events:rows.map(([id,opp],i)=>({id,season:{year:i===2 ? 2026 : 2027},seasonType:{type:i===1 ? 3 : 2},
+      competitions:[{competitors:[{team:{id:'150'}},{team:{id:i===3 ? '999' : opp},curatedRank:{current:i===4 ? 99 : 3}}]}]}))};
+  };
+  const path='/schedule/ncaab/game/42?compact=1';
+  const results = await Promise.all([get(path),get(path)]);
+  for(const {data,status} of results) {
+    assert.equal(status,200);
+    assert.deepEqual(data.lastFiveGames.DUKE.map(e=>e.opponentRank),[3,null,null,null,null]);
+    assert.equal(data.lastFiveGames.HARV[0].opponentRank,null);
+  }
+  assert.equal(calls.filter(url=>url.includes('/schedule?season=2027')).length,2);
+  assert.equal(calls.filter(url=>url.includes('/summary?')).length,1);
+});
+
+test('malformed FBS rank metadata cannot discard the rest of an expanded game', async () => {
+  response = () => ({
+    header: { id: '41', league: { slug: 'college-football' }, season: {year:2026,type:2}, week:14,
+      competitions: [{ date:'2026-12-05T21:00Z', status:{type:{state:'pre'}} }] },
+    gameInfo: { venue:{fullName:'Home Field'} },
+    lastFiveGames: [null, {team:{id:'2',abbreviation:'BAD'},events:{}}, {team:{id:'1',abbreviation:'OK'},events:[
+      null, {id:'11',week:13,gameDate:'2026-11-28T18:00Z',opponent:{id:'9',curatedRank:{current:20}}}
+    ]}]
+  });
+  const {status,data}=await get('/schedule/ncaaf/game/41?compact=1');
+  assert.equal(status,200);
+  assert.equal(data.venue,'Home Field');
+  assert.deepEqual(data.lastFiveGames.OK.map(g=>g.opponentRank),[20]);
+});
+
+test('a slow basketball rank feed leaves the basic card usable and warms the shared cache for reopening', async () => {
+  let release;
+  const feed = new Promise(resolve => { release = resolve; });
+  response = async url => {
+    if (url.pathname.endsWith('/summary')) return {
+      header:{league:{slug:'mens-college-basketball'},season:{year:2027},competitions:[
+        { status:{type:{state:'pre'}},competitors:[{team:{id:'4'}}] }]},
+      lastFiveGames:[{team:{id:'4',abbreviation:'A'},events:[{id:'41',score:'33-11',opponent:{id:'3'}}]}]
+    };
+    await feed;
+    return {events:[{id:'41',season:{year:2027},seasonType:{type:2},competitions:[
+      {competitors:[{team:{id:'3'},curatedRank:{current:15}},{team:{id:'4'}}]}]}]};
+  };
+  const path='/schedule/ncaab/game/42?compact=1';
+  let timeout;
+  try {
+    const {data,status} = await Promise.race([get(path),new Promise((_,reject)=>{
+      timeout=setTimeout(()=>reject(Error('Basic card blocked on optional ranks')),1500);
+    })]);
+    assert.equal(status,200);
+    assert.equal(data.lastFiveGames.A[0].score,'33-11');
+    assert.equal(data.lastFiveGames.A[0].opponentRank,null);
+  } finally {
+    clearTimeout(timeout);
+    release();
+  }
+  const {data}=await get(path);
+  assert.equal(data.lastFiveGames.A[0].opponentRank,15);
+  assert.equal(calls.length,2);
 });

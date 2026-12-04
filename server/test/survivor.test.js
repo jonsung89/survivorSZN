@@ -219,3 +219,137 @@ integration('commissioner double-pick edits roll back both slots on failure and 
   assert.deepEqual((await slots()).map(p => [p.team_id,p.result]), [['2','win'], ['3','loss']]);
   assert.deepEqual(await league.state(), { strikes: 1, status: 'active' });
 });
+
+integration('dashboard returns both current-week slots in order and suppresses picks outside the league season', async () => {
+  const league = await fixture({ season: year, doubles: [13] });
+  const past = await fixture({ season: year - 1, doubles: [13] });
+  const row = async id => (await request('/leagues/my-leagues')).data.leagues.find(item => item.id === id);
+  assert.equal((await league.pick(13, '3', 2)).status, 200);
+  const partial = await row(league.id);
+  assert.equal(partial.requiredPicks, 2);
+  assert.deepEqual(partial.currentWeekPicks, [{ pickNumber: 2, teamId: '3' }]);
+  assert.equal((await league.pick(13, '1')).status, 200);
+  const both = await row(league.id);
+  assert.deepEqual(both.currentWeekPicks, [{ pickNumber: 1, teamId: '1' }, { pickNumber: 2, teamId: '3' }]);
+  assert.equal(both.currentPickTeamId, '1');
+  assert.equal((await past.pick(13, '1')).status, 200);
+  assert.deepEqual((await row(past.id)).currentWeekPicks, []);
+});
+
+integration('report generation keeps complete reports through provider failure and separates seasons', async t => {
+  const reports = require('../services/ncaab-tournament');
+  const { generateRecap } = require('../services/daily-recap');
+  const providerApp = express();
+  providerApp.use(express.json());
+  let truncated = false;
+  const models = [];
+  providerApp.post('/v1/messages', (req, res) => {
+    models.push(req.body.model);
+    const body = req.body.messages[0].content;
+    const text = body.includes('===SEPARATOR===') ? 'Summary===SEPARATOR===Members===SEPARATOR===Games===SEPARATOR===Today' :
+      body.includes('===FULL REPORT===') ? '===FULL REPORT=== Matchup ===CONCISE REPORT=== Prediction.' :
+      body.includes('Condense') ? 'Short report.' : 'Scouting report.';
+    res.json({ role: 'assistant', content: [{ type: 'text', text }], stop_reason: truncated ? 'max_tokens' : 'end_turn' });
+  });
+  const local = await new Promise(done => { const s = providerApp.listen(0, '127.0.0.1', () => done(s)); });
+  const sdkVars = ['ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','ANTHROPIC_MODEL'];
+  const previous = sdkVars.map(k => process.env[k]);
+  Object.assign(process.env, { ANTHROPIC_API_KEY: 'local-fixture', ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + local.address().port });
+  delete process.env.ANTHROPIC_MODEL;
+  t.after(() => {
+    sdkVars.forEach((k,i) => { if (previous[i] === undefined) delete process.env[k]; else process.env[k] = previous[i]; });
+    local.closeAllConnections();
+    return new Promise(done => local.close(done));
+  });
+  const home = { id: '31', name: 'Home' }, away = { id: '32', name: 'Away' };
+  const games = [{ id: '101', date: '2027-03-19T22:00Z', competitions: [{ notes: [{ headline: 'East Regional - First Round' }],
+    competitors: [home, away].map((team, i) => ({ team, curatedRank: { current: i ? 16 : 1 } })) }] }];
+  t.mock.method(global, 'fetch', (url, options) => String(url).startsWith('https:') ?
+    Promise.resolve(Response.json(String(url).includes('/scoreboard') ? { events: games } : { team: home })) : nativeFetch(url, options));
+  const season = year + 1;
+  const getStored = () => reports.getStoredReport(home.id, season);
+  const run = () => reports.generateAllReports(season, { teamId: home.id, force: true });
+  assert.equal((await run()).generated, 1);
+  assert.deepEqual(models, ['claude-sonnet-5-5', 'claude-sonnet-5-5']);
+  const stored = await getStored();
+  assert.equal(stored.report, 'Scouting report.');
+  assert.equal(stored.conciseReport, 'Short report.');
+  process.env.ANTHROPIC_MODEL = 'fixture-model';
+  assert.ok(await reports.generateMatchupReport(home, away, season));
+  await db.query("INSERT INTO matchup_reports(team1_id,team2_id,season,report,concise_report) VALUES('31','32',$1,'Prior season','Prior summary')", [season - 1]);
+  assert.equal((await reports.generateMatchupReport(away, home, season - 1)).report, 'Prior season');
+  const data = { games: [], memberScores: [], prospects: [], todaysGames: [], todayPickAnalysis: [], todayProspects: [] };
+  assert.equal((await generateRecap(data)).tldr, 'Summary');
+  assert.deepEqual(models.slice(2), ['fixture-model', 'fixture-model']);
+  truncated = true;
+  assert.equal((await run()).failed, 1);
+  assert.deepEqual(await getStored(), stored);
+  await assert.rejects(generateRecap(data), /incomplete/i);
+});
+
+integration('tournament sync, direct refresh and scoring retain a verified final through stale and incomplete feeds', async t => {
+  const { syncTournamentFromESPN, refreshGameFromESPN } = require('../services/ncaab-tournament');
+  const { clearCache } = require('../services/espn');
+  const season = year + 4;
+  const league = await fixture({ sport: 'ncaab', season });
+  let status = 'STATUS_FINAL', winner = true, score = 77;
+  function game(id, round, ids) {
+    return { id, date: new Date().toISOString(), competitions: [{ notes: [{ headline: 'East Regional - ' + round }],
+      status: { type: { name: status } }, competitors: ids.map((teamId, i) => ({
+        id: teamId, team: { id: teamId, name: 'Team ' + teamId }, curatedRank: { current: i ? 16 : 1 },
+        score: i ? '65' : String(score), winner: i === 0 && winner })) }] };
+  }
+  const board = () => ({ events: [game('b', 'First Round', ['91','92']), game('ff2','Opening Round',['93','94']),
+    ...(includeExtra ? [game('ff1','Opening Round',['95','96'])] : [])].reverse() });
+  let includeExtra = false;
+  t.mock.method(global, 'fetch', (url, options) => String(url).startsWith('https:') ? Promise.resolve(Response.json(
+    String(url).includes('/summary?') ? { header: { competitions: board().events.find(g => g.id === 'b').competitions } } : board()
+  )) : nativeFetch(url, options));
+  clearCache();
+  const tournament = await syncTournamentFromESPN(season);
+  const c = await db.getOne('INSERT INTO bracket_challenges(league_id,season,tournament_id) VALUES($1,$2,$3) RETURNING id', [league.id, season, tournament.id]);
+  const legacy = await fixture({ sport: 'ncaab', season });
+  const legacyChallenge = await db.getOne(`INSERT INTO bracket_challenges(league_id,season,tournament_data)
+    VALUES($1,$2,'{"slots":{"2":{"espnEventId":"b"}}}') RETURNING id`, [legacy.id, season]);
+  const bracket = await db.getOne(`INSERT INTO brackets(challenge_id,user_id,is_submitted,picks) VALUES($1,$2,true,'{"1":"91"}') RETURNING id`, [c.id,commissioner]);
+  const settle = () => request('/brackets/update-results', {});
+  assert.equal((await settle()).status, 200);
+  const legacyResult = () => db.getOne('SELECT slot_number, xmin::text AS version FROM bracket_results WHERE challenge_id=$1', [legacyChallenge.id]);
+  const firstRead = await legacyResult();
+  assert.equal(firstRead.slot_number, 2);
+  await settle();
+  assert.deepEqual(await legacyResult(), firstRead);
+  const gameRow = () => db.getOne("SELECT id,status,team1_score,winning_team_espn_id FROM tournament_games WHERE tournament_id=$1 AND espn_event_id='b'", [tournament.id]);
+  const before = await gameRow();
+  assert.equal(before.winning_team_espn_id, '91');
+  const points = () => db.getOne('SELECT total_score FROM brackets WHERE id=$1', [bracket.id]);
+  assert.equal((await points()).total_score, 1);
+  includeExtra = true;
+  for (const nextStatus of ['STATUS_IN_PROGRESS', 'STATUS_FINAL']) {
+    status = nextStatus; winner = false; score = 2; clearCache();
+    assert.equal((await settle()).status, 200);
+    await refreshGameFromESPN(tournament.id, before.id);
+    assert.deepEqual(await gameRow(), before);
+    assert.equal((await points()).total_score, 1);
+    assert.equal((await db.getOne('SELECT status FROM bracket_results WHERE challenge_id=$1 AND slot_number=1', [c.id])).status, 'final');
+  }
+  assert.deepEqual((await db.getAll('SELECT espn_event_id,winning_team_espn_id FROM tournament_games WHERE tournament_id=$1 AND round=-1 ORDER BY espn_event_id', [tournament.id]))
+    .map(g => [g.espn_event_id,g.winning_team_espn_id]), [['ff1',null],['ff2','93']]);
+  status = 'STATUS_FINAL'; score = 82; winner = true; clearCache();
+  await settle();
+  assert.equal((await gameRow()).team1_score, 82);
+});
+
+integration('strike audit includes manual adjustments and identifies drift without changing members', async () => {
+  const sql = require('node:fs').readFileSync(require.resolve('../scripts/audit-survivor-strikes.sql'), 'utf8');
+  const league = await fixture();
+  assert.equal((await league.pick(13, '1')).status, 200);
+  finish(); await settle();
+  const adjust = await request('/leagues/' + league.id + '/members/' + league.member + '/strikes', { action: 'remove', week: 13 });
+  assert.equal(adjust.status, 200);
+  const audited = async () => (await db.getAll(sql)).filter(row => row.member_id === league.member);
+  assert.deepEqual(await audited(), []);
+  await db.query('UPDATE league_members SET strikes=2 WHERE id=$1', [league.member]);
+  assert.equal((await audited())[0].manual_adjustment, '-1');
+  assert.deepEqual(await league.state(), { strikes: 2, status: 'active' });
+});

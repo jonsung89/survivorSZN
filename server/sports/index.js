@@ -3,6 +3,7 @@ const nba = require('./nba');
 const mlb = require('./mlb');
 const nhl = require('./nhl');
 const ncaab = require('./ncaab');
+const ncaaf = require('./ncaaf');
 
 // Registry of all sport modules
 const sports = new Map();
@@ -11,6 +12,7 @@ sports.set(nba.id, nba);
 sports.set(mlb.id, mlb);
 sports.set(nhl.id, nhl);
 sports.set(ncaab.id, ncaab);
+sports.set(ncaaf.id, ncaaf);
 
 function getSport(sportId) {
   const sport = sports.get(sportId);

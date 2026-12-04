@@ -52,16 +52,6 @@ class NCAABProvider extends BaseSportProvider {
     return [{ value: 1, label: 'Tournament Start' }];
   }
 
-  async isSeasonOver(season) {
-    const now = new Date();
-    const year = now.getFullYear();
-    const month = now.getMonth();
-    // NCAAB season: Nov-April
-    if (season < year) return true;
-    if (season === year && month >= 4) return true; // May+
-    return false;
-  }
-
   clearCache() {}
 }
 

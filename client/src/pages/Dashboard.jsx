@@ -27,6 +27,8 @@ export default function Dashboard() {
   const tl = useThemedLogo();
   const [loading, setLoading] = useState(true);
   const [leagues, setLeagues] = useState([]);
+  const [leagueError, setLeagueError] = useState(false);
+  const [reloadLeagues, setReloadLeagues] = useState(0);
   const [pendingPicks, setPendingPicks] = useState([]);
   const [seasonInfo, setSeasonInfo] = useState(null);
   const [firstGame, setFirstGame] = useState(null);
@@ -39,81 +41,28 @@ export default function Dashboard() {
   const [membersDialog, setMembersDialog] = useState({ open: false, leagueId: null, leagueName: '', defaultTab: 'winners' });
   useEffect(() => {
     let cancelled = false;
-    
+    let busy = false;
     const load = async () => {
-      try {
-        const [leaguesData, pendingData, seasonData] = await Promise.all([
-          leagueAPI.getMyLeagues(),
-          userAPI.getPendingPicks(),
-          nflAPI.getSeason().catch(() => null)
-        ]);
-
-        if (cancelled) return;
-
-        // Handle new API response format: { success: true, leagues: [...] }
-        if (leaguesData.success && leaguesData.leagues) {
-          setLeagues(leaguesData.leagues);
-        } else if (Array.isArray(leaguesData)) {
-          setLeagues(leaguesData);
-        } else {
-          setLeagues([]);
-        }
-
-        // Handle pending picks response
-        if (pendingData.success && pendingData.pendingPicks) {
-          setPendingPicks(pendingData.pendingPicks);
-        } else if (pendingData.pendingPicks) {
-          setPendingPicks(pendingData.pendingPicks);
-        } else {
-          setPendingPicks([]);
-        }
-
-        setSeasonInfo(seasonData);
-
-        // Skip schedule fetch if season is over
-        if (seasonData?.isSeasonOver) {
-          if (!cancelled) setLoading(false);
-          return;
-        }
-
-        // Fetch schedule to get first game time
-        if (seasonData?.week) {
-          try {
-            const scheduleData = await nflAPI.getSchedule(seasonData.week, seasonData.season, seasonData.seasonType || 2);
-
-            if (cancelled) return;
-
-            if (scheduleData?.games?.length > 0) {
-              const now = new Date();
-              const games = scheduleData.games;
-
-              setAllGames(games);
-
-              const hasStartedGames = games.some(g => {
-                if (g.status === 'STATUS_IN_PROGRESS' || g.status === 'STATUS_FINAL') return true;
-                const gameTime = new Date(g.date);
-                return gameTime <= now && g.status !== 'STATUS_SCHEDULED';
-              });
-              setWeekStarted(hasStartedGames);
-            }
-          } catch (err) {
-            console.error('Failed to fetch schedule:', err);
-          }
-        }
-      } catch (error) {
-        console.error('Failed to load dashboard:', error);
-      }
-      if (!cancelled) {
-        setLoading(false);
-      }
+      if (busy || document.hidden) return;
+      busy = true;
+      const [membership, pending] = await Promise.allSettled([leagueAPI.getMyLeagues(), userAPI.getPendingPicks()]);
+      busy = false;
+      if (cancelled) return;
+      const list = membership.value?.leagues ?? membership.value;
+      if (Array.isArray(list)) setLeagues(list);
+      setLeagueError(!Array.isArray(list));
+      if (Array.isArray(pending.value?.pendingPicks)) setPendingPicks(pending.value.pendingPicks);
+      setLoading(false);
     };
-    
     load();
-    
+    window.addEventListener('focus', load);
+    document.addEventListener('visibilitychange', load);
     return () => {
       cancelled = true;
+      window.removeEventListener('focus', load);
+      document.removeEventListener('visibilitychange', load);
     };
-  }, []);
+  }, [reloadLeagues, user?.id]);
 
   // Fetch game details for live games (to get betting data)
   useEffect(() => {
@@ -216,10 +165,11 @@ export default function Dashboard() {
       busy = true;
       try {
         const season = await nflAPI.getSeason();
+        if (cancelled) return;
+        setSeasonInfo(season);
         const schedule = season.isSeasonOver || season.displayName === 'Offseason' ? { games: [] } :
           await nflAPI.getSchedule(season.week, season.season, season.seasonType);
         if (cancelled) return;
-        setSeasonInfo(season);
         setAllGames(schedule.games);
         setWeekStarted(schedule.games.some(g => Date.parse(g.date) <= Date.now() && g.status !== 'STATUS_SCHEDULED'));
       } catch (error) {
@@ -228,6 +178,7 @@ export default function Dashboard() {
         busy = false;
       }
     };
+    refresh();
     const interval = setInterval(refresh, 60000);
     document.addEventListener('visibilitychange', refresh);
     return () => {
@@ -524,7 +475,10 @@ export default function Dashboard() {
           </Link>
         </div>
 
-        {leagues.length === 0 ? (
+        {leagueError && <p role="alert" className="mb-3 text-sm text-fg/70">
+          Your leagues couldn’t refresh. <button className="underline" onClick={() => setReloadLeagues(n => n + 1)}>Try again</button>
+        </p>}
+        {leagues.length === 0 && leagueError ? null : leagues.length === 0 ? (
           <div className="glass-card rounded-xl p-6 sm:p-8 text-center">
             <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-fg/5 flex items-center justify-center mx-auto mb-4">
               <Trophy className="w-7 h-7 sm:w-8 sm:h-8 text-fg/30" />
@@ -548,6 +502,8 @@ export default function Dashboard() {
           const renderLeagueRow = (league, i, isPast) => {
             const sportMod = getSportModule(league.sportId || 'nfl');
             const isBracketLeague = sportMod.gameType === 'bracket';
+            const picks = league.currentWeekPicks ?? (league.currentPickTeamId
+              ? [{ pickNumber: 1, teamId: league.currentPickTeamId }] : []);
             const isWinner = isPast && league.winners?.some(w => w.isMe);
 
             return (
@@ -691,20 +647,23 @@ export default function Dashboard() {
                         </>
                       );
                     })() : null
-                  ) : !isPast && league.memberStatus === 'active' && league.currentPickTeamId ? (
-                    <div className="flex items-center gap-2">
-                      {(() => {
-                        const team = sportMod.getTeam(league.currentPickTeamId);
-                        return team ? (
-                          <>
-                            {team.logo && <img src={tl(team.logo)} alt="" className="w-6 h-6 object-contain" />}
-                            <span className="text-fg/70 text-sm font-medium">{team.abbreviation}</span>
-                          </>
-                        ) : null;
-                      })()}
+                  ) : !isPast && league.memberStatus === 'active' && league.requiredPicks !== 0 ? (
+                    <div className="flex flex-col items-end gap-0.5">
+                      {picks.map(pick => {
+                        const team = sportMod.getTeam(pick.teamId);
+                        return (
+                          <span key={pick.pickNumber} className="flex items-center gap-1.5 text-sm font-medium text-fg/75">
+                            {team?.logo && <img src={tl(team.logo)} alt="" className="h-5 w-5 object-contain" />}
+                            <span aria-label={team?.name}>{team?.abbreviation || pick.teamId}</span>
+                          </span>
+                        );
+                      })}
+                      {picks.length < (league.requiredPicks || 1) && (
+                        <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
+                          {league.requiredPicks === 2 ? `${picks.length} of 2 picked` : 'No pick'}
+                        </span>
+                      )}
                     </div>
-                  ) : !isPast && league.memberStatus === 'active' ? (
-                    <span className="text-amber-600 text-sm font-medium">No pick</span>
                   ) : null}
 
                   {/* Strike dots (hide for bracket leagues) */}

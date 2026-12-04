@@ -3,9 +3,11 @@ import nba from './nba';
 import mlb from './mlb';
 import nhl from './nhl';
 import ncaab from './ncaab';
+import ncaaf from './ncaaf';
 
 const sportModules = {
   ncaab,
+  ncaaf,
   nfl,
   nba,
   mlb,

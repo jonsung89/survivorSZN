@@ -167,7 +167,7 @@ export default function CreateLeague() {
             Sport
           </label>
           <div className="flex flex-wrap gap-2">
-            {getAllSports().map(sport => {
+            {getAllSports().filter(sport => sport.gameType !== 'schedule').map(sport => {
               const isAvailable = sport.gameType === 'survivor' || sport.gameType === 'bracket';
               const isSelected = formData.sportId === sport.id;
               const sportMod = getSportModule(sport.id);

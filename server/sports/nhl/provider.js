@@ -36,15 +36,6 @@ class NHLProvider extends BaseSportProvider {
     return nhlService.getLeagueStatRankings(statKey);
   }
 
-  async isSeasonOver(season) {
-    const now = new Date();
-    const year = now.getFullYear();
-    const month = now.getMonth();
-    if (season < year) return true;
-    if (season === year && month >= 6) return true; // July+
-    return false;
-  }
-
   clearCache() {}
 }
 

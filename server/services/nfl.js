@@ -496,15 +496,27 @@ const getTeamSeasonResults = async (teamId, season) => {
   }
 };
 
+// Reuse the calendar included in the selected week's scoreboard, even on an empty week.
+function schedulePeriods(league, season) {
+  if (Number(league?.season?.year) !== Number(season) || !Array.isArray(league?.calendar)) return [];
+  return league.calendar.flatMap(phase => {
+    const seasonType = Number(phase?.value);
+    if (![1, 2].includes(seasonType) || !Array.isArray(phase.entries)) return [];
+    return phase.entries.filter(entry => Number.isInteger(Number(entry?.value)) && Number(entry?.value) > 0)
+      .map(entry => ({ seasonType, week: Number(entry.value), label: entry.label || `Week ${entry.value}`, dates: entry.detail || '' }));
+  });
+}
+
 // Get schedule for a specific week with enhanced team data
-const getWeekSchedule = async (season, week, seasonType = 2, { scoresOnly = false } = {}) => {
+const getWeekSchedulePage = async (season, week, seasonType = 2, { scoresOnly = false } = {}) => {
   try {
     const url = `${API_BASE}/scoreboard?seasontype=${seasonType}&week=${week}&dates=${season}`;
     console.log(`[getWeekSchedule] =================================`);
     console.log(`[getWeekSchedule] URL: ${url}`);
     console.log(`[getWeekSchedule] Season: ${season}, Week: ${week}, SeasonType: ${seasonType}`);
     const data = await fetchScoreboard(url);
-    if (!data.events.length) return [];
+    const periods = schedulePeriods(data.leagues?.[0], season);
+    if (!data.events.length) return { games: [], periods };
 
     console.log(`[getWeekSchedule] Found ${data.events.length} games for ${seasonType === 3 ? 'playoff' : 'regular season'} week ${week}`);
 
@@ -543,7 +555,7 @@ const getWeekSchedule = async (season, week, seasonType = 2, { scoresOnly = fals
     console.log(`[getWeekSchedule] Total: ${totalCompleted} completed games across ${teamIds.size} teams`);
     console.log('[getWeekSchedule] ===============================');
 
-    return data.events.map(event => {
+    const games = data.events.map(event => {
       const competition = event.competitions?.[0];
       const homeCompetitor = competition?.competitors?.find(c => c.homeAway === 'home');
       const awayCompetitor = competition?.competitors?.find(c => c.homeAway === 'away');
@@ -716,10 +728,14 @@ const getWeekSchedule = async (season, week, seasonType = 2, { scoresOnly = fals
         odds: parseOdds()
       };
     });
+    return { games, periods };
   } catch (error) {
     throw error;
   }
 };
+
+const getWeekSchedule = async (season, week, seasonType, options) =>
+  (await getWeekSchedulePage(season, week, seasonType, options)).games;
 
 // Static team data fallback
 const NFL_TEAMS = {
@@ -1870,6 +1886,7 @@ module.exports = {
   getSeasonPeriods,
   getCurrentSeason,
   getWeekSchedule,
+  getWeekSchedulePage,
   getEspnWeekParams,
   getTeams,
   getTeam,

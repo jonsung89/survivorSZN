@@ -1,4 +1,6 @@
 import TodaySchedule from './TodaySchedule';
+import NFLWeekNavigation, { FIRST_NFL_SCHEDULE_SEASON } from '../components/NFLWeekNavigation';
+import './SportSchedule.css';
 import CollegeFootballSchedule from './CollegeFootballSchedule';
 import useTodaySchedule from '../hooks/useTodaySchedule';
 import { SPORT_TABS } from '../utils/schedule-tabs';
@@ -6,7 +8,7 @@ import { getLocalDateStr } from '../utils/schedule-date';
 import useDailySchedule from '../hooks/useDailySchedule';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Calendar, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Trophy, TrendingUp, Users, Target, AlertTriangle, ArrowRight } from 'lucide-react';
+import { Calendar, ChevronLeft, ChevronRight, ChevronDown, Trophy, TrendingUp, Users, Target, AlertTriangle, ArrowRight, MapPin } from 'lucide-react';
 import { nflAPI, scheduleAPI, bracketAPI } from '../api';
 import BroadcastLogo from '../components/BroadcastLogo';
 import { useAuth } from '../context/AuthContext';
@@ -140,11 +142,53 @@ const StandingBadge = ({ label, rank }) => {
   return <span className="font-medium text-fg/45">{label} #{rank}</span>;
 };
 
+const liveStatuses = new Set(['STATUS_IN_PROGRESS', 'STATUS_HALFTIME', 'STATUS_END_PERIOD',
+  'STATUS_FIRST_HALF', 'STATUS_SECOND_HALF', 'in_progress']);
+
+function isGamePast(game) {
+  return game.completed === true || game.status === 'STATUS_FINAL' || game.status === 'final';
+}
+
+function isGameLive(game) {
+  return !isGamePast(game) && liveStatuses.has(game.status);
+}
+
+function GameStatus({ game, sport }) {
+  if (isGamePast(game)) {
+    const detail = game.statusDetail || '';
+    return <span className="schedule-status-text">{/^final\s*\//i.test(detail) ? detail : 'Final'}</span>;
+  }
+  if (isGameLive(game)) {
+    let detail = game.statusDetail;
+    if (sport === 'ncaab') {
+      const clockAndHalf = /^(\d{1,2}:\d{2})\s*[-–]\s*(1st|2nd)(?: half)?$/i.exec(detail || '');
+      if (clockAndHalf) detail = clockAndHalf[2].toLowerCase() + ' half · ' + clockAndHalf[1];
+    }
+    return (
+      <span className="schedule-live-status">
+        <span className="schedule-live-word">Live</span>
+        {detail && detail.toLowerCase() !== 'live' && <span>{detail}</span>}
+      </span>
+    );
+  }
+  if (/POSTPONED|CANCEL+ED|SUSPENDED|DELAYED|ABANDONED/i.test(game.status) && game.statusDetail) {
+    return <span className="schedule-status-text">{game.statusDetail}</span>;
+  }
+  return <time className="schedule-status-text" dateTime={game.date}>{new Date(game.date).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}</time>;
+}
+
+function ScoreDisplay({ score, className }) {
+  const animating = useAnimatedScore(score);
+  return <span className={className + (animating ? ' score-animate' : '')}>{score ?? '–'}</span>;
+}
+
 // DatePicker component for daily sports
 function DatePicker({ date, onChange }) {
   const dateObj = new Date(date + 'T12:00:00'); // noon to avoid timezone issues
+  const isToday = date === getLocalDateStr();
   const formatted = dateObj.toLocaleDateString('en-US', {
-    weekday: 'long', month: 'long', day: 'numeric', year: 'numeric'
+    weekday: isToday ? undefined : 'short', month: 'short', day: 'numeric',
+    ...(dateObj.getFullYear() !== new Date().getFullYear() && { year: 'numeric' })
   });
 
   const changeDate = (delta) => {
@@ -153,28 +197,22 @@ function DatePicker({ date, onChange }) {
     onChange(getLocalDateStr(d));
   };
 
-  const isToday = date === getLocalDateStr();
-
   return (
-    <div className="flex items-center gap-2 mb-4 sm:mb-6">
-      <button aria-label="Previous day" onClick={() => changeDate(-1)} className="p-2 bg-fg/5 hover:bg-fg/10 rounded-lg transition-colors flex-shrink-0">
-        <ChevronLeft className="w-5 h-5 text-fg" />
-      </button>
-      <label className="relative flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-center focus-within:ring-2 focus-within:ring-fg/50">
-        <span className="text-fg font-medium text-sm sm:text-base">{formatted}</span>
-        <Calendar className="h-4 w-4 shrink-0 text-fg/60" />
-        <input type="date" value={date} aria-label="Choose schedule date"
-          onClick={event => event.currentTarget.showPicker?.()}
-          onChange={event => { if (event.target.value) onChange(event.target.value); }}
-          className="absolute inset-0 h-full w-full cursor-pointer opacity-0" />
-      </label>
-      <button aria-label="Next day" onClick={() => changeDate(1)} className="p-2 bg-fg/5 hover:bg-fg/10 rounded-lg transition-colors flex-shrink-0">
-        <ChevronRight className="w-5 h-5 text-fg" />
-      </button>
+    <div className="schedule-day-controls">
+      <div className="schedule-date-stepper">
+        <button aria-label="Previous day" onClick={() => changeDate(-1)}><ChevronLeft size={17} /></button>
+        <label>
+          <Calendar size={15} aria-hidden="true" />{isToday ? `Today, ${formatted}` : formatted}
+          <input type="date" value={date} aria-label="Choose schedule date"
+            onClick={event => event.currentTarget.showPicker?.()}
+            onChange={event => { if (event.target.value) onChange(event.target.value); }} />
+        </label>
+        <button aria-label="Next day" onClick={() => changeDate(1)}><ChevronRight size={17} /></button>
+      </div>
       {!isToday && (
         <button
           onClick={() => onChange(getLocalDateStr())}
-          className="px-3 py-2 bg-fg/10 hover:bg-fg/15 rounded-lg transition-colors text-fg text-sm font-medium flex-shrink-0"
+          className="schedule-back-today"
         >
           Today
         </button>
@@ -245,16 +283,14 @@ function SportSchedule({ selectedSport }) {
     date: searchParams.get('date'),
   });
   const [season, setSeason] = useState(null);
-  const [currentWeek, setCurrentWeek] = useState(1);
-  const [currentSeasonType, setCurrentSeasonType] = useState(2);
+  const [nflCalendar, setNFLCalendar] = useState(null);
   const [selectedWeek, setSelectedWeek] = useState(1);
   const [selectedSeasonType, setSelectedSeasonType] = useState(2); // 2 = regular, 3 = playoffs
   const [schedule, setSchedule] = useState([]);
   const [playoffSchedule, setPlayoffSchedule] = useState({}); // { roundNum: games[] }
   const [loading, setLoading] = useState(true);
   const [scheduleLoading, setScheduleLoading] = useState(false);
-  const [showSeasonDropdown, setShowSeasonDropdown] = useState(false);
-  const [currentYear, setCurrentYear] = useState(null);
+  const [weekCalendar, setWeekCalendar] = useState(null);
   const [expandedGame, setExpandedGame] = useState(null);
   const [gameDetails, setGameDetails] = useState({});
   const [gameInjuries, setGameInjuries] = useState({});
@@ -283,9 +319,6 @@ function SportSchedule({ selectedSport }) {
 
   const [prospects, setProspects] = useState([]);
   const [detailTab, setDetailTab] = useState('summary');
-  const weekTabsRef = useRef(null);
-  const weekButtonRefs = useRef({});
-  const seasonDropdownRef = useRef(null);
   const dailySeasonDropdownRef = useRef(null);
   const expandedAtRef = useRef(null); // Timestamp when game card was expanded
 
@@ -422,17 +455,12 @@ function SportSchedule({ selectedSport }) {
     if (!liveGames.length) return;
     const prevStatuses = prevGameStatusesRef.current;
     const finished = recentlyFinishedRef.current;
-    const LIVE_STATUSES = new Set([
-      'STATUS_IN_PROGRESS', 'STATUS_HALFTIME', 'STATUS_END_PERIOD',
-      'STATUS_FIRST_HALF', 'STATUS_SECOND_HALF', 'in_progress'
-    ]);
-
     for (const game of liveGames) {
-      const isFinal = game.status === 'STATUS_FINAL' || game.status === 'final';
+      const isFinal = isGamePast(game);
       const prevStatus = prevStatuses.get(game.id);
 
       // Only mark as recently finished if we saw it transition from live → final
-      if (isFinal && prevStatus && LIVE_STATUSES.has(prevStatus) && !finished.has(game.id)) {
+      if (isFinal && prevStatus && liveStatuses.has(prevStatus) && !finished.has(game.id)) {
         finished.set(game.id, Date.now());
       }
 
@@ -562,14 +590,8 @@ function SportSchedule({ selectedSport }) {
     const game = liveGames.find(g => g.id === expandedGame);
     if (!game) return;
 
-    const isFinal = game.status === 'STATUS_FINAL' || game.status === 'final';
-    const isLive =
-      game.status === 'STATUS_IN_PROGRESS' ||
-      game.status === 'STATUS_HALFTIME' ||
-      game.status === 'STATUS_END_PERIOD' ||
-      game.status === 'STATUS_FIRST_HALF' ||
-      game.status === 'STATUS_SECOND_HALF' ||
-      game.status === 'in_progress';
+    const isFinal = isGamePast(game);
+    const isLive = isGameLive(game);
 
     // Game just went final — keep polling until we receive the "End of Game" play
     // (typeId 412 with game-ending text). ESPN's scoreboard goes final before the
@@ -872,7 +894,6 @@ function SportSchedule({ selectedSport }) {
   };
 
   // Generate season options (current year back to 2020)
-  const seasonOptions = Array.from({ length: currentYear - 2019 }, (_, i) => currentYear - i);
   const playoffRoundNumbers = [1, 2, 3, 5]; // Wild Card, Divisional, Conference, Super Bowl
 
   // Daily sport season helpers
@@ -946,14 +967,16 @@ function SportSchedule({ selectedSport }) {
             const link = initialUrlParams.current;
             const linkYear = Number(link.season);
             const linkType = Number(link.seasonType);
-            setSeason(!previous && linkYear >= year - 5 && linkYear <= year ? linkYear : year);
-            setSelectedWeek(linkWeek >= 1 && linkWeek <= 18 ? linkWeek : week);
-            setSelectedSeasonType(!previous && [1, 2, 3].includes(linkType) ? linkType : seasonType);
+            const targetYear = !previous && linkYear >= FIRST_NFL_SCHEDULE_SEASON && linkYear <= year ? linkYear : year;
+            const targetType = !previous && [1, 2, 3].includes(linkType) ? linkType : targetYear === year ? seasonType : 2;
+            const defaultWeek = targetType === seasonType && targetYear === year ? week : 1;
+            const maxWeek = targetType === 2 ? 18 : 5;
+            setSeason(targetYear);
+            setSelectedSeasonType(targetType);
+            setSelectedWeek(Number.isInteger(linkWeek) && linkWeek >= 1 && linkWeek <= maxWeek ? linkWeek : defaultWeek);
           }
-          setCurrentYear(year);
-          setCurrentWeek(week);
-          setCurrentSeasonType(seasonType);
           lastCalendar.current = result;
+          setNFLCalendar(result);
         }
       } catch (error) {
         console.error('Failed to load season:', error);
@@ -985,14 +1008,23 @@ function SportSchedule({ selectedSport }) {
       busy = true;
       try {
         if (selectedSeasonType === 3) {
-          const rounds = await Promise.all(playoffRoundNumbers.map(async round =>
-            [round, (await nflAPI.getSchedule(round, season, 3)).games]
-          ));
-          if (!cancelled) setPlayoffSchedule(Object.fromEntries(rounds.filter(([, games]) => games.length)));
+          const rounds = await Promise.all(playoffRoundNumbers.map(round => nflAPI.getSchedule(round, season, 3)));
+          if (!cancelled) {
+            const calendar = rounds.find(round => round.periods?.length);
+            if (calendar) setWeekCalendar({ season, periods: calendar.periods });
+            setPlayoffSchedule(Object.fromEntries(rounds.filter(round => round.games.length).map(round => [round.week, round.games])));
+          }
         } else {
           const result = await nflAPI.getSchedule(selectedWeek, season, selectedSeasonType);
           if (!Array.isArray(result.games)) throw new Error('Invalid NFL schedule');
-          if (!cancelled) setSchedule(result.games);
+          if (!cancelled) {
+            setSchedule(result.games);
+            if (result.periods?.length) {
+              setWeekCalendar({ season, periods: result.periods });
+              const weeks = result.periods.filter(p => p.seasonType === selectedSeasonType);
+              if (weeks.length && !weeks.some(p => p.week === selectedWeek)) setSelectedWeek(weeks[0].week);
+            }
+          }
         }
         if (!cancelled) setScheduleError(false);
       } catch {
@@ -1004,7 +1036,6 @@ function SportSchedule({ selectedSport }) {
     };
     setScheduleLoading(true);
     load();
-    weekButtonRefs.current[`${selectedSeasonType}-${selectedWeek}`]?.scrollIntoView({ block: 'nearest', inline: 'center' });
     const interval = setInterval(load, 60000);
     document.addEventListener('visibilitychange', load);
     return () => {
@@ -1017,9 +1048,6 @@ function SportSchedule({ selectedSport }) {
   // Close dropdown when clicking outside
   useEffect(() => {
     const handleClickOutside = (event) => {
-      if (seasonDropdownRef.current && !seasonDropdownRef.current.contains(event.target)) {
-        setShowSeasonDropdown(false);
-      }
       if (dailySeasonDropdownRef.current && !dailySeasonDropdownRef.current.contains(event.target)) {
         setShowDailySeasonDropdown(false);
       }
@@ -1080,12 +1108,11 @@ function SportSchedule({ selectedSport }) {
     };
   }, [selectedSport, needsRankings]);
 
-  const handleSeasonChange = (newSeason) => {
-    setSeason(newSeason);
-    setShowSeasonDropdown(false);
-    // Reset to week 1 regular season when changing seasons
-    setSelectedWeek(1);
-    setSelectedSeasonType(2);
+  const selectNFLPeriod = (year, type, week) => {
+    setSeason(year);
+    setSelectedSeasonType(type);
+    setSelectedWeek(week);
+    setExpandedGame(null);
   };
 
   const toggleGameExpand = async (gameId, game = null) => {
@@ -1172,76 +1199,13 @@ function SportSchedule({ selectedSport }) {
     });
   };
 
-  const isGamePast = (game) => {
-    return game.status === 'STATUS_FINAL' || game.status === 'final';
-  };
-
-  const isGameLive = (game) => {
-    if (
-      game.status === 'STATUS_IN_PROGRESS' ||
-      game.status === 'STATUS_HALFTIME' ||
-      game.status === 'STATUS_END_PERIOD' ||
-      game.status === 'STATUS_FIRST_HALF' ||
-      game.status === 'STATUS_SECOND_HALF' ||
-      game.status === 'in_progress'
-    ) return true;
-
-    // Recently finished games stay sorted with live games for a 5-minute grace period
-    // so the card doesn't jump away while the user is still watching final plays
-    const isFinal = game.status === 'STATUS_FINAL' || game.status === 'final';
-    if (isFinal && recentlyFinishedRef.current.has(game.id)) {
-      const finishedAt = recentlyFinishedRef.current.get(game.id);
-      if (Date.now() - finishedAt < RECENTLY_FINISHED_MS) return true;
-    }
-
-    return false;
-  };
-
-  // Sort: live games first, then by start time ascending
-  const sortGames = (games) => {
-    return [...games].sort((a, b) => {
-      const aLive = isGameLive(a) ? 0 : 1;
-      const bLive = isGameLive(b) ? 0 : 1;
-      if (aLive !== bLive) return aLive - bLive;
-      return new Date(a.date) - new Date(b.date);
-    });
-  };
-
-  const getStatusDisplay = (game) => {
-    if (isGameLive(game)) {
-      return (
-        <div className="flex items-center gap-2">
-          <span className="flex items-center gap-1.5 text-xs font-bold text-white bg-red-600 px-2.5 py-1 rounded-full">
-            <span className="w-2 h-2 bg-white rounded-full animate-pulse" />
-            {game.statusDetail || 'LIVE'}
-          </span>
-          {liveData.isAutoUpdating && (
-            <span className="flex items-center gap-1 text-xs text-fg/40">
-              <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse" />
-              Auto update
-            </span>
-          )}
-        </div>
-      );
-    }
-    if (isGamePast(game)) {
-      return (
-        <span className="text-xs font-medium text-fg/80 bg-fg/10 px-2 py-1 rounded-full">
-          Final
-        </span>
-      );
-    }
-    const date = new Date(game.date);
-    return (
-      <span className="text-sm text-fg/80">
-        {date.toLocaleTimeString('en-US', {
-          hour: 'numeric',
-          minute: '2-digit',
-          hour12: true
-        })}
-      </span>
-    );
-  };
+  // Keep a just-finished game in place while its status and score immediately show Final.
+  const pinNearLive = game => isGameLive(game) || (isGamePast(game) && (
+    liveStatuses.has(prevGameStatusesRef.current.get(game.id)) ||
+    Date.now() - recentlyFinishedRef.current.get(game.id) < RECENTLY_FINISHED_MS
+  ));
+  const sortGames = games => [...games].sort((a, b) =>
+    Number(pinNearLive(b)) - Number(pinNearLive(a)) || new Date(a.date) - new Date(b.date));
 
   // Open team info dialog
   const openTeamInfo = (team, e) => {
@@ -1261,16 +1225,6 @@ function SportSchedule({ selectedSport }) {
     }
   };
 
-  // Clickable team component
-  const ClickableTeam = ({ team, children, className = '' }) => (
-    <button
-      onClick={(e) => openTeamInfo(team, e)}
-      className={`hover:opacity-80 transition-opacity cursor-pointer text-left ${className}`}
-    >
-      {children}
-    </button>
-  );
-
   const getScore = (team) => {
     if (!team?.score && team?.score !== 0) return null;
     if (typeof team.score === 'object') {
@@ -1288,14 +1242,6 @@ function SportSchedule({ selectedSport }) {
     acc[day].push(game);
     return acc;
   }, {});
-
-  const regularWeeks = Array.from({ length: 18 }, (_, i) => i + 1);
-
-  const isCurrentSelection = () => {
-    return season === currentYear && 
-           selectedSeasonType === currentSeasonType && 
-           selectedWeek === currentWeek;
-  };
 
   // Render expanded content for upcoming games
   const renderUpcomingGameDetails = (game) => {
@@ -1396,7 +1342,7 @@ function SportSchedule({ selectedSport }) {
 
         {/* Team Season Stats — Sport-specific */}
         {(() => {
-          const isPreseason = (selectedSport === 'nfl' ? currentSeasonType : dailySportSeasons[selectedSport]?.seasonType) === 1;
+          const isPreseason = (selectedSport === 'nfl' ? selectedSeasonType : dailySportSeasons[selectedSport]?.seasonType) === 1;
           const config = SEASON_STATS_CONFIG[selectedSport] || SEASON_STATS_CONFIG.nfl;
 
           // Build stat rows for a team from scoreboard + details data
@@ -2031,23 +1977,6 @@ function SportSchedule({ selectedSport }) {
     );
   };
 
-  // Animated score display component
-  const ScoreDisplay = ({ score, className }) => {
-    const animating = useAnimatedScore(score);
-    return (
-      <span className={`${className} inline-block ${animating ? 'score-animate' : ''}`}>
-        {score ?? 0}
-      </span>
-    );
-  };
-
-  /** Inline rank prefix for mobile — returns a span with "#N " or null */
-  const rankPrefix = (team) => {
-    const r = Number(team?.ranking?.current);
-    if (!Number.isFinite(r) || r <= 0 || r >= 99) return null;
-    return <span className="text-fg/50 font-semibold">#{r} </span>;
-  };
-
   // Render NBA prospect section for a game card
   const renderProspectSection = (game) => {
     if (selectedSport !== 'ncaab') return null;
@@ -2140,310 +2069,74 @@ function SportSchedule({ selectedSport }) {
     );
   };
 
-  // Render a single game card
   const renderGameCard = (game, index) => {
     const isPast = isGamePast(game);
-    const isLive = isGameLive(game);
+    const showScores = isPast || isGameLive(game);
     const isExpanded = expandedGame === game.id;
-    const expandButton = (
-      <button type="button" aria-expanded={isExpanded}
-        aria-label={`${isExpanded ? 'Hide' : 'Show'} matchup details for ${game.awayTeam?.name || game.awayTeam?.abbreviation} at ${game.homeTeam?.name || game.homeTeam?.abbreviation}`}
-        onClick={event => { event.stopPropagation(); toggleGameExpand(game.id, game); }}
-        className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md text-fg/60 hover:bg-fg/5 focus-visible:ring-2 focus-visible:ring-fg/60">
-        <ChevronDown aria-hidden="true" className={`h-4 w-4 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
-      </button>
-    );
-    
-    // Format date for mobile
-    const gameDate = new Date(game.date);
-    const dateStr = gameDate.toLocaleDateString('en-US', { weekday: 'short', month: 'numeric', day: 'numeric' });
-    const timeStr = gameDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
-    
+    const away = getScore(game.awayTeam);
+    const home = getScore(game.homeTeam);
+    const renderTeam = (team, side, score, otherScore) => {
+      const dim = isPast && score != null && otherScore != null && score < otherScore;
+      const name = team?.name || team?.abbreviation || 'TBD';
+      return (
+        <button type="button" className={`schedule-team schedule-team-${side}`} data-trailing={dim}
+          onClick={e => openTeamInfo(team, e)}>
+          <span className="sr-only">Team details for </span>
+          {team?.logo ? <img src={tl(team.logo)} className="schedule-team-logo" alt="" /> :
+            <span className="schedule-team-fallback" aria-hidden="true" style={{ backgroundColor: team?.color }}>{team?.abbreviation || '?'}</span>}
+          <span className="schedule-team-copy">
+            <span className="schedule-team-name">
+              {selectedSport === 'ncaab' && <TeamRankBadge team={team} />}
+              {name}
+            </span>
+            <span className="schedule-team-record">
+              {team?.record && <span>{team.record}</span>}
+              {getTeamStandingBadges(team).map(b => <StandingBadge key={b.label} {...b} />)}
+            </span>
+          </span>
+        </button>
+      );
+    };
+
     return (
-      <div
-        key={game.id || index}
-        id={'matchup-' + game.id}
-        tabIndex={-1}
-        className={`
-          glass-card scroll-mt-20 rounded-xl p-3 sm:p-4 transition-all cursor-pointer overflow-hidden ${isExpanded ? '' : 'hover:bg-fg/5'}
-          ${isLive ? 'ring-1 ring-red-500/30' : ''}
-          ${isExpanded ? 'ring-1 ring-white/20' : ''}
-        `}
-        onClick={() => toggleGameExpand(game.id, game)}
-      >
-        {/* Mobile Layout - Vertical Stack */}
-        <div className="sm:hidden">
-          {game.notes && (
-            <div className="text-[11px] text-fg/50 font-medium mb-1.5 truncate">{game.notes}</div>
-          )}
-          <div className="flex">
-            {/* Teams Column */}
-            <div className="flex-1 space-y-2">
-              {/* Away Team */}
-              <div className={`flex items-start gap-2.5 ${isPast && getScore(game.awayTeam) < getScore(game.homeTeam) ? 'opacity-50' : ''}`}>
-                <ClickableTeam team={game.awayTeam}>
-                  {game.awayTeam?.logo ? (
-                    <img
-                      src={tl(game.awayTeam.logo)}
-                      alt={game.awayTeam.abbreviation}
-                      className="w-7 h-7 object-contain flex-shrink-0"
-                    />
-                  ) : (
-                    <div
-                      className="w-7 h-7 rounded-full flex items-center justify-center text-white font-bold text-[10px] flex-shrink-0 overflow-hidden"
-                      style={{ backgroundColor: game.awayTeam?.color || '#666' }}
-                    >
-                      {(game.awayTeam?.abbreviation || '?').slice(0, 3)}
-                    </div>
-                  )}
-                </ClickableTeam>
-                {isPast || isLive ? (
-                  <>
-                    {selectedSport === 'ncaab' && <TeamRankBadge team={game.awayTeam} />}
-                    <ClickableTeam team={game.awayTeam}>
-                      <span className="text-fg font-medium text-base hover:underline">
-                        {game.awayTeam?.name || game.awayTeam?.abbreviation || 'TBD'}
-                      </span>
-                    </ClickableTeam>
-                    <ScoreDisplay
-                      score={getScore(game.awayTeam)}
-                      className={`ml-auto font-bold text-base ${
-                        isPast && getScore(game.awayTeam) < getScore(game.homeTeam) ? 'text-fg/40' : 'text-fg'
-                      }`}
-                    />
-                  </>
-                ) : (
-                  <span className="flex-1 min-w-0 text-base leading-snug">
-                      <span className="text-fg font-medium hover:underline hover:opacity-80 cursor-pointer" onClick={(e) => openTeamInfo(game.awayTeam, e)}>
-                        {selectedSport === 'ncaab' && rankPrefix(game.awayTeam)}{game.awayTeam?.name || game.awayTeam?.abbreviation || 'TBD'}
-                      </span>
-                      {game.awayTeam?.record && <span className="text-sm text-fg/45 font-medium ml-1.5 whitespace-nowrap">{game.awayTeam.record}</span>}
-                  </span>
-                )}
-              </div>
-
-              {/* Home Team */}
-              <div className={`flex items-start gap-2.5 ${isPast && getScore(game.homeTeam) < getScore(game.awayTeam) ? 'opacity-50' : ''}`}>
-                <ClickableTeam team={game.homeTeam}>
-                  {game.homeTeam?.logo ? (
-                    <img
-                      src={tl(game.homeTeam.logo)}
-                      alt={game.homeTeam.abbreviation}
-                      className="w-7 h-7 object-contain flex-shrink-0"
-                    />
-                  ) : (
-                    <div
-                      className="w-7 h-7 rounded-full flex items-center justify-center text-white font-bold text-[10px] flex-shrink-0 overflow-hidden"
-                      style={{ backgroundColor: game.homeTeam?.color || '#666' }}
-                    >
-                      {(game.homeTeam?.abbreviation || '?').slice(0, 3)}
-                    </div>
-                  )}
-                </ClickableTeam>
-                {isPast || isLive ? (
-                  <>
-                    {selectedSport === 'ncaab' && <TeamRankBadge team={game.homeTeam} />}
-                    <ClickableTeam team={game.homeTeam}>
-                      <span className="text-fg font-medium text-base hover:underline">
-                        {game.homeTeam?.name || game.homeTeam?.abbreviation || 'TBD'}
-                      </span>
-                    </ClickableTeam>
-                    <ScoreDisplay
-                      score={getScore(game.homeTeam)}
-                      className={`ml-auto font-bold text-base ${
-                        isPast && getScore(game.homeTeam) < getScore(game.awayTeam) ? 'text-fg/40' : 'text-fg'
-                      }`}
-                    />
-                  </>
-                ) : (
-                  <span className="flex-1 min-w-0 text-base leading-snug">
-                        <span className="text-fg font-medium hover:underline hover:opacity-80 cursor-pointer" onClick={(e) => openTeamInfo(game.homeTeam, e)}>
-                          {selectedSport === 'ncaab' && rankPrefix(game.homeTeam)}{game.homeTeam?.name || game.homeTeam?.abbreviation || 'TBD'}
-                        </span>
-                        {game.homeTeam?.record && <span className="text-sm text-fg/45 font-medium ml-1.5 whitespace-nowrap">{game.homeTeam.record}</span>}
-                  </span>
-                )}
-              </div>
-            </div>
-            
-            {/* Game Info Column */}
-            <div className="flex-shrink-0 pl-4 border-l border-fg/10 ml-4 flex flex-col justify-center items-end max-w-[90px]">
-              {isLive ? (
-                <div className="flex flex-col items-end gap-0.5">
-                  <span className="flex items-center justify-end gap-1.5 text-xs font-bold text-white bg-red-600 px-2 py-0.5 rounded-full">
-                    <span className="w-1.5 h-1.5 bg-white rounded-full animate-pulse" />
-                    LIVE
-                  </span>
-                  {game.statusDetail && (
-                    <span className="text-sm text-fg/50">{game.statusDetail}</span>
-                  )}
-                  {liveData.isAutoUpdating && (
-                    <span className="text-xs text-fg/40 flex items-center gap-1">
-                      <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse" />
-                      Auto update
-                    </span>
-                  )}
-                </div>
-              ) : isPast ? (
-                <span className="text-sm font-medium text-fg/50">Final</span>
-              ) : (
-                <>
-                  <span className="text-sm text-fg/70 font-medium">{dateStr}</span>
-                  <span className="text-sm text-fg/50">{timeStr}</span>
-                  {game.broadcast && (
-                    <span className="text-right leading-tight mt-0.5">
-                      <BroadcastLogo broadcast={game.broadcast} />
-                    </span>
-                  )}
-                </>
-              )}
-              {expandButton}
-            </div>
+      <div key={game.id || index} id={'matchup-' + game.id} tabIndex={-1}
+        className="schedule-scorecard scroll-mt-20" data-expanded={isExpanded}
+        onClick={() => toggleGameExpand(game.id, game)}>
+        <div className="schedule-card-meta">
+          <div className="schedule-card-context">
+            <GameStatus game={game} sport={selectedSport} />
+            {game.broadcast && !isPast && <span className="schedule-network"><BroadcastLogo broadcast={game.broadcast} /></span>}
+            {game.notes && <span className="schedule-game-note">{game.notes}</span>}
           </div>
-          
-          {renderProspectSection(game)}
-
-          {/* Expanded Content - Mobile */}
-          {isExpanded && (
-            (isPast || isLive) ? renderCompletedGameDetails(game) : renderUpcomingGameDetails(game)
-          )}
+          <button type="button" aria-expanded={isExpanded} className="schedule-card-expand"
+            aria-label={`${isExpanded ? 'Hide' : 'Show'} matchup details for ${game.awayTeam?.name || game.awayTeam?.abbreviation} at ${game.homeTeam?.name || game.homeTeam?.abbreviation}`}
+            onClick={event => { event.stopPropagation(); toggleGameExpand(game.id, game); }}>
+            <ChevronDown size={16} aria-hidden="true" />
+          </button>
         </div>
-
-        {/* Desktop Layout - Horizontal */}
-        <div className="hidden sm:block">
-          {/* Game Header */}
-          <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
-              {getStatusDisplay(game)}
-              {game.broadcast && !isPast && <BroadcastLogo broadcast={game.broadcast} />}
-              {game.notes && (
-                <span className="text-xs text-fg/70 bg-fg/5 px-2 py-0.5 rounded-full font-medium">
-                  {game.notes}
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-2">
-              {game.venue && (
-                <span className="text-xs text-fg/60 truncate max-w-[200px]">
-                  {game.venue}
-                </span>
-              )}
-              {expandButton}
-            </div>
-          </div>
-
-          {/* Teams */}
-          <div className="flex items-center gap-4">
-            {/* Away Team */}
-            <div className={`flex-1 flex items-center gap-3 ${isPast && getScore(game.awayTeam) < getScore(game.homeTeam) ? 'opacity-50' : ''}`}>
-              <ClickableTeam team={game.awayTeam}>
-                {game.awayTeam?.logo ? (
-                  <img
-                    src={tl(game.awayTeam.logo)}
-                    alt={game.awayTeam.abbreviation}
-                    className="w-10 h-10 object-contain"
-                  />
-                ) : (
-                  <div
-                    className="w-10 h-10 rounded-full flex items-center justify-center text-white font-bold text-xs"
-                    style={{ backgroundColor: game.awayTeam?.color || '#666' }}
-                  >
-                    {game.awayTeam?.abbreviation || '?'}
-                  </div>
-                )}
-              </ClickableTeam>
-              <ClickableTeam team={game.awayTeam} className="min-w-0 text-left">
-                <div className="text-fg font-medium text-base truncate hover:underline flex items-center gap-1.5">
-                  {selectedSport === 'ncaab' && <TeamRankBadge team={game.awayTeam} />}
-                  <span className="truncate">{game.awayTeam?.name || game.awayTeam?.abbreviation || 'TBD'}</span>
-                </div>
-                {(game.awayTeam?.record ||
-                  game.awayTeam?.standingSummary ||
-                  getTeamStandingBadges(game.awayTeam).length > 0) && (
-                  <div className="mt-0.5 flex items-center gap-2 text-sm">
-                    {game.awayTeam?.record && (
-                      <span className="text-sm font-medium text-fg/45">{game.awayTeam.record}</span>
-                    )}
-                    {getTeamStandingBadges(game.awayTeam).map((b, i) => (
-                      <StandingBadge key={`${b.label}-${b.rank}-${i}`} label={b.label} rank={b.rank} />
-                    ))}
-                  </div>
-                )}
-              </ClickableTeam>
-            </div>
-
-            {/* Score / VS */}
-            <div className="flex-shrink-0 text-center min-w-[80px]">
-              {isPast || isLive ? (
-                <div className="flex items-center justify-center gap-2">
-                  <ScoreDisplay
-                    score={getScore(game.awayTeam)}
-                    className={`text-2xl font-bold ${
-                      isPast && getScore(game.awayTeam) < getScore(game.homeTeam) ? 'text-fg/40' : 'text-fg'
-                    }`}
-                  />
-                  <span className="text-fg/30">-</span>
-                  <ScoreDisplay
-                    score={getScore(game.homeTeam)}
-                    className={`text-2xl font-bold ${
-                      isPast && getScore(game.homeTeam) < getScore(game.awayTeam) ? 'text-fg/40' : 'text-fg'
-                    }`}
-                  />
-                </div>
-              ) : (
-                <span className="text-fg/30 text-sm">vs</span>
-              )}
-            </div>
-
-            {/* Home Team */}
-            <div className={`flex-1 flex items-center justify-end gap-3 ${isPast && getScore(game.homeTeam) < getScore(game.awayTeam) ? 'opacity-50' : ''}`}>
-              <ClickableTeam team={game.homeTeam} className="min-w-0 text-right">
-                <div className="text-fg font-medium text-base truncate hover:underline flex items-center justify-end gap-1.5">
-                  {selectedSport === 'ncaab' && <TeamRankBadge team={game.homeTeam} />}
-                  <span className="truncate">{game.homeTeam?.name || game.homeTeam?.abbreviation || 'TBD'}</span>
-                </div>
-                {(game.homeTeam?.record ||
-                  game.homeTeam?.standingSummary ||
-                  getTeamStandingBadges(game.homeTeam).length > 0) && (
-                  <div className="mt-0.5 flex items-center justify-end gap-2 text-sm">
-                    {game.homeTeam?.record && (
-                      <span className="text-sm font-medium text-fg/45">{game.homeTeam.record}</span>
-                    )}
-                    {getTeamStandingBadges(game.homeTeam).map((b, i) => (
-                      <StandingBadge key={`${b.label}-${b.rank}-${i}`} label={b.label} rank={b.rank} />
-                    ))}
-                  </div>
-                )}
-              </ClickableTeam>
-              <ClickableTeam team={game.homeTeam}>
-                {game.homeTeam?.logo ? (
-                  <img
-                    src={tl(game.homeTeam.logo)}
-                    alt={game.homeTeam.abbreviation}
-                    className="w-10 h-10 object-contain"
-                  />
-                ) : (
-                  <div
-                    className="w-10 h-10 rounded-full flex items-center justify-center text-white font-bold text-xs"
-                    style={{ backgroundColor: game.homeTeam?.color || '#666' }}
-                  >
-                    {game.homeTeam?.abbreviation || '?'}
-                  </div>
-                )}
-              </ClickableTeam>
-            </div>
-          </div>
-          
-          {renderProspectSection(game)}
-
-          {/* Expanded Content - Desktop */}
-          {isExpanded && (
-            (isPast || isLive) ? renderCompletedGameDetails(game) : renderUpcomingGameDetails(game)
-          )}
+        <div className="schedule-scoreboard">
+          {renderTeam(game.awayTeam, 'away', away, home)}
+          {showScores && <ScoreDisplay score={away} className={'schedule-score away-score' + (isPast && away != null && home != null && away < home ? ' muted-score' : '')} />}
+          <span className="schedule-score-divider" aria-hidden="true">{showScores ? '–' : 'vs'}</span>
+          {showScores && <ScoreDisplay score={home} className={'schedule-score home-score' + (isPast && away != null && home != null && home < away ? ' muted-score' : '')} />}
+          {renderTeam(game.homeTeam, 'home', home, away)}
         </div>
+        {renderProspectSection(game)}
+        {isExpanded && <>
+          {game.venue && <div className="schedule-game-venue"><MapPin size={14} aria-hidden="true" />{game.venue}</div>}
+          {showScores ? renderCompletedGameDetails(game) : renderUpcomingGameDetails(game)}
+        </>}
       </div>
     );
   };
+
+  const dailyGroups = new Map();
+  for (const game of liveGames) {
+    const day = getLocalDateStr(new Date(game.date));
+    if (!dailyGroups.has(day)) dailyGroups.set(day, []);
+    dailyGroups.get(day).push(game);
+  }
+  const liveCount = liveGames.filter(isGameLive).length;
 
   if (loading && selectedSport === 'nfl') {
     return <Loading text="Loading NFL schedule…" />;
@@ -2455,22 +2148,23 @@ function SportSchedule({ selectedSport }) {
         /* Daily sport rendering (NBA, MLB, NHL, NCAAB) */
         <>
           {/* Header with Season Info & Dropdown */}
-          <div className="relative z-10 mb-4 sm:mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 animate-in">
+          <div className="relative z-10 flex items-center justify-between gap-3">
             <div>
-              <h1 className="font-display text-2xl sm:text-3xl font-bold text-fg">
-                {selectedSportTab?.name} Schedule
+              <h1 className="font-display text-3xl sm:text-4xl font-bold text-fg">
+                {selectedSport === 'ncaab' ? 'Men’s college basketball' : selectedSportTab.name + ' schedule'}
               </h1>
-              {dailySportSeasons[selectedSport] && (
+              {dailySportSeasons[selectedSport] && selectedDate === getLocalDateStr() && (
                 <p className="text-fg/60 text-sm sm:text-base mt-1">
-                  {currentOffseason ? 'Offseason' : formatSeasonYear(selectedSport, shownDailyYear)}
-                  {selectedDate === getLocalDateStr() && !currentOffseason && ' ' + getSeasonTypeLabel(dailySportSeasons[selectedSport].seasonType)}
+                  {currentOffseason ? 'Offseason' : getSeasonTypeLabel(dailySportSeasons[selectedSport].seasonType)}
                 </p>
               )}
             </div>
 
             {dailySportSeasons[selectedSport] && (
-              <div className="relative" ref={dailySeasonDropdownRef}>
+              <div className="relative shrink-0 whitespace-nowrap" ref={dailySeasonDropdownRef}>
                 <button
+                  aria-label={'Choose season, ' + formatSeasonYear(selectedSport, shownDailyYear)}
+                  aria-expanded={showDailySeasonDropdown}
                   onClick={() => setShowDailySeasonDropdown(!showDailySeasonDropdown)}
                   className="flex items-center gap-2 px-4 py-2 bg-fg/10 hover:bg-fg/15 rounded-lg transition-colors text-fg text-sm font-medium"
                 >
@@ -2479,7 +2173,7 @@ function SportSchedule({ selectedSport }) {
                 </button>
 
                 {showDailySeasonDropdown && (
-                  <div className="absolute left-0 sm:right-0 sm:left-auto mt-2 w-36 bg-elevated border border-fg/20 rounded-lg shadow-2xl z-50 overflow-hidden">
+                  <div className="absolute right-0 mt-2 w-36 bg-elevated border border-fg/20 rounded-lg shadow-2xl z-50 overflow-hidden">
                     {getDailySeasonOptions(selectedSport).map(year => (
                       <button
                         key={year}
@@ -2499,15 +2193,17 @@ function SportSchedule({ selectedSport }) {
             )}
           </div>
 
-          {/* Date Picker */}
-          <DatePicker date={selectedDate} onChange={setSelectedDate} />
-
-          {/* Delayed scores banner */}
-          {(dailyDelayed || liveData.isDelayed) && (
-            <div className="flex items-center gap-2 text-xs text-amber-400/80 bg-amber-400/10 px-3 py-2 rounded-lg mb-3">
-              <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
-              Scores may be delayed
-            </div>
+          <div className="schedule-day-bar">
+            <DatePicker date={selectedDate} onChange={setSelectedDate} />
+            {!dailyLoading && !dailyError && liveGames.length > 0 && (
+              <div className="schedule-day-count" role="status">
+                <span>{liveGames.length} {liveGames.length === 1 ? 'game' : 'games'}</span>
+                {liveCount > 0 && <span className="schedule-count-live">{liveCount} live</span>}
+              </div>
+            )}
+          </div>
+          {!dailyLoading && !dailyError && (dailyDelayed || liveData.isDelayed) && (
+            <div role="status" className="schedule-delay"><AlertTriangle size={14} />Scores may be delayed</div>
           )}
 
           {/* Loading / Games */}
@@ -2540,26 +2236,14 @@ function SportSchedule({ selectedSport }) {
             </div>
           ) : (
             <div className="space-y-6">
-              {(() => {
-                const grouped = liveGames.reduce((acc, game) => {
-                  const day = formatDay(game.date);
-                  if (!acc[day]) acc[day] = [];
-                  acc[day].push(game);
-                  return acc;
-                }, {});
-
-                return Object.entries(grouped).map(([day, games]) => (
-                  <div key={day}>
-                    <h2 className="text-sm font-semibold text-fg/50 uppercase tracking-wider mb-3 flex items-center gap-2">
-                      <Calendar className="w-4 h-4" />
-                      {day}
-                    </h2>
-                    <div className="space-y-2">
-                      {sortGames(games).map((game, index) => renderGameCard(game, index))}
-                    </div>
-                  </div>
-                ));
-              })()}
+              {[...dailyGroups].map(([day, games]) => (
+                <section key={day} aria-label={formatDay(games[0].date)}>
+                  {(dailyGroups.size > 1 || day !== selectedDate) && (
+                    <h2 className="mb-2 text-sm font-semibold text-fg/65">{formatDay(games[0].date)}</h2>
+                  )}
+                  <div className="space-y-2">{sortGames(games).map(renderGameCard)}</div>
+                </section>
+              ))}
             </div>
           )}
         </>
@@ -2571,165 +2255,9 @@ function SportSchedule({ selectedSport }) {
       ) : (
         /* NFL weekly rendering - all existing code preserved */
         <>
-          {/* Header with Season Dropdown */}
-          <div className="mb-4 sm:mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 animate-in">
-            <div>
-              <h1 className="font-display text-2xl sm:text-3xl font-bold text-fg">
-                NFL Schedule
-              </h1>
-              <p className="text-fg/60 text-sm sm:text-base mt-1">
-                {selectedSeasonType === 3
-                  ? `${season} Playoffs`
-                  : `${season} ${selectedSeasonType === 1 ? 'Preseason' : 'Regular Season'}`
-                }
-              </p>
-            </div>
-
-            {/* Current Week Button & Season Dropdown */}
-            <div className="flex items-center gap-2">
-              {/* Current Week Button - show when not viewing current */}
-              {(selectedSeasonType !== currentSeasonType ||
-                (selectedSeasonType === 2 && selectedWeek !== currentWeek) ||
-                season !== currentYear) && (
-                <button
-                  onClick={() => {
-                    setSeason(currentYear);
-                    setSelectedSeasonType(currentSeasonType);
-                    if (currentSeasonType === 2) {
-                      setSelectedWeek(currentWeek);
-                    }
-                  }}
-                  className="flex items-center gap-1.5 px-3 py-2 bg-nfl-blue hover:bg-blue-600 rounded-lg transition-colors text-white text-sm font-medium"
-                >
-                  <Calendar className="w-4 h-4" />
-                  <span className="hidden sm:inline">Current</span>
-                </button>
-              )}
-
-              {/* Season Dropdown */}
-              <div className="relative" ref={seasonDropdownRef}>
-                <button
-                  onClick={() => setShowSeasonDropdown(!showSeasonDropdown)}
-                  className="flex items-center gap-2 px-4 py-2 bg-fg/10 hover:bg-fg/15 rounded-lg transition-colors text-fg text-sm font-medium"
-                >
-                  {season}
-                  <ChevronDown className={`w-4 h-4 transition-transform ${showSeasonDropdown ? 'rotate-180' : ''}`} />
-                </button>
-
-                {showSeasonDropdown && (
-                  <div className="absolute left-0 sm:right-0 sm:left-auto mt-2 w-36 bg-elevated border border-fg/20 rounded-lg shadow-2xl z-50 overflow-hidden">
-                    {seasonOptions.map(year => (
-                      <button
-                        key={year}
-                        onClick={() => handleSeasonChange(year)}
-                        className={`w-full px-4 py-2.5 text-left text-sm transition-colors ${
-                          year === season
-                            ? 'bg-nfl-blue text-white'
-                            : 'text-fg hover:bg-fg/10'
-                        }`}
-                      >
-                        {year} Season
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Season Type Toggle */}
-          <div className="flex gap-2 mb-4">
-            <button
-              onClick={() => {
-                setSelectedSeasonType(2);
-                // If on current season, go to current week; otherwise go to week 1
-                if (season === currentYear && currentSeasonType === 2) {
-                  setSelectedWeek(currentWeek);
-                } else {
-                  setSelectedWeek(1);
-                }
-              }}
-              className={`flex-1 sm:flex-none px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
-                selectedSeasonType === 2
-                  ? 'bg-nfl-blue text-white'
-                  : 'bg-fg/5 text-fg/60 hover:bg-fg/10'
-              }`}
-            >
-              Regular Season
-            </button>
-            <button
-              onClick={() => {
-                setSelectedSeasonType(3);
-              }}
-              className={`flex-1 sm:flex-none px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
-                selectedSeasonType === 3
-                  ? 'bg-nfl-blue text-white'
-                  : 'bg-fg/5 text-fg/60 hover:bg-fg/10'
-              }`}
-            >
-              Playoffs
-            </button>
-          </div>
-
-          {/* Week Selector - Only show for regular season */}
-          {selectedSeasonType === 2 && (
-            <div className="mb-4 sm:mb-6">
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => {
-                    if (selectedWeek > 1) {
-                      setSelectedWeek(selectedWeek - 1);
-                    }
-                  }}
-                  disabled={selectedWeek <= 1}
-                  className="p-2 bg-fg/5 hover:bg-fg/10 rounded-lg transition-colors disabled:opacity-30 flex-shrink-0"
-                >
-                  <ChevronLeft className="w-5 h-5 text-fg" />
-                </button>
-
-                <div className="flex-1 overflow-x-auto scrollbar-hide pt-2" ref={weekTabsRef}>
-                  <div className="flex gap-1.5 sm:gap-2 pb-1">
-                    {regularWeeks.map(week => {
-                      const isSelected = selectedWeek === week;
-                      const isCurrent = season === currentYear && currentSeasonType === 2 && week === currentWeek;
-
-                      return (
-                        <button
-                          key={`regular-${week}`}
-                          ref={el => weekButtonRefs.current[`2-${week}`] = el}
-                          onClick={() => setSelectedWeek(week)}
-                          className={`
-                            relative px-3 sm:px-4 py-2 rounded-lg text-sm font-medium whitespace-nowrap transition-all flex-shrink-0
-                            ${isSelected
-                              ? 'bg-nfl-blue text-white'
-                              : 'bg-fg/5 text-fg/60 hover:bg-fg/10 hover:text-fg'
-                            }
-                          `}
-                        >
-                          <span className="hidden sm:inline">Week </span>{week}
-                          {isCurrent && (
-                            <span className={`absolute -top-1.5 -right-1 w-2.5 h-2.5 rounded-full ${isSelected ? 'bg-yellow-400' : 'bg-green-500'}`} />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <button
-                  onClick={() => {
-                    if (selectedWeek < 18) {
-                      setSelectedWeek(selectedWeek + 1);
-                    }
-                  }}
-                  disabled={selectedWeek >= 18}
-                  className="p-2 bg-fg/5 hover:bg-fg/10 rounded-lg transition-colors disabled:opacity-30 flex-shrink-0"
-                >
-                  <ChevronRight className="w-5 h-5 text-fg" />
-                </button>
-              </div>
-            </div>
-          )}
+          <NFLWeekNavigation season={season} week={selectedWeek} seasonType={selectedSeasonType}
+            current={nflCalendar} periods={weekCalendar?.season === season ? weekCalendar.periods : []}
+            onSelect={selectNFLPeriod} />
 
           {/* Loading state for schedule */}
           {scheduleLoading ? (

@@ -2,7 +2,8 @@ const express = require('express');
 const router = express.Router();
 const { 
   getCurrentSeason, 
-  getWeekSchedule, 
+  getWeekSchedule,
+  getWeekSchedulePage,
   getTeams, 
   getTeam,
   getGameDetails,
@@ -154,7 +155,7 @@ router.get('/schedule/:week', async (req, res) => {
     console.log('Target season:', targetSeason);
     console.log('Calling getWeekSchedule with:', targetSeason, weekNum, seasonTypeNum);
     
-    const games = await getWeekSchedule(targetSeason, weekNum, seasonTypeNum);
+    const { games, periods } = await getWeekSchedulePage(targetSeason, weekNum, seasonTypeNum);
     
     console.log('Got', games.length, 'games');
     console.log('=== End Schedule Request ===');
@@ -163,6 +164,7 @@ router.get('/schedule/:week', async (req, res) => {
       season: targetSeason,
       week: weekNum,
       seasonType: seasonTypeNum,
+      periods,
       games
     });
   } catch (error) {
